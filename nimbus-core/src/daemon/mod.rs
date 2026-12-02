@@ -123,33 +123,69 @@ pub fn remove_pid(path: &Path) {
     }
 }
 
-/// Check if another instance is running
-#[cfg(unix)]
-pub fn check_other_instance(pid_path: &Path) -> bool {
-    if !pid_path.exists() {
-        return false;
-    }
-    let pid_str = match fs::read_to_string(pid_path) {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => return false,
-    };
-    let pid: i32 = match pid_str.parse() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
+/// An exclusive lock on the PID file, held for the life of the process.
+///
+/// The kernel releases the lock when the process exits, however it exits
+/// (crash, SIGKILL, power loss), so a PID file left behind never blocks the
+/// next start. Checking whether the recorded PID is alive cannot do this: in a
+/// container the restarted daemon is PID 1 again, the same PID the stale file
+/// records, and on a host the PID may have been reused by another process.
+pub struct PidLock {
+    _file: fs::File,
+}
 
-    match unsafe { libc::kill(pid, 0) } {
-        0 => {
-            warn!("Another nimbusdns process is already running (PID: {})", pid);
-            true
-        }
-        _ => false,
+/// Outcome of [`lock_pid_file`].
+pub enum PidLockResult {
+    /// The lock is ours and the file holds our PID.
+    Acquired(PidLock),
+    /// Another live process holds the lock (its PID, if readable).
+    HeldByOther(Option<u32>),
+}
+
+/// Take the PID file lock and write our PID into it.
+#[cfg(unix)]
+pub fn lock_pid_file(path: &Path) -> anyhow::Result<PidLockResult> {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            let mut contents = String::new();
+            let _ = file.read_to_string(&mut contents);
+            let pid = contents.trim().parse().ok();
+            match pid {
+                Some(pid) => warn!("Another nimbusdns process is already running (PID: {})", pid),
+                None => warn!("Another nimbusdns process holds {}", path.display()),
+            }
+            return Ok(PidLockResult::HeldByOther(pid));
+        }
+        return Err(anyhow::anyhow!("Cannot lock PID file {}: {}", path.display(), err));
+    }
+
+    file.set_len(0)?;
+    file.rewind()?;
+    write!(file, "{}", std::process::id())?;
+    file.flush()?;
+    info!("PID of nimbusdns process: {}", std::process::id());
+    Ok(PidLockResult::Acquired(PidLock { _file: file }))
 }
 
 #[cfg(not(unix))]
-pub fn check_other_instance(_pid_path: &Path) -> bool {
-    false
+pub fn lock_pid_file(path: &Path) -> anyhow::Result<PidLockResult> {
+    save_pid(path)?;
+    let file = fs::File::open(path)?;
+    Ok(PidLockResult::Acquired(PidLock { _file: file }))
 }
 
 #[cfg(test)]
@@ -173,27 +209,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_check_other_instance() {
-        let missing = temp_pid("missing");
-        let _ = fs::remove_file(&missing);
-        assert!(!check_other_instance(&missing), "missing pid file → no other instance");
+    fn test_stale_pid_file_does_not_block_start() {
+        // A PID file left by a crash, holding a PID that is alive (our own,
+        // as when a restarted container is PID 1 again) must not block.
+        let path = temp_pid("stale");
+        fs::write(&path, std::process::id().to_string()).unwrap();
+        let lock = match lock_pid_file(&path).unwrap() {
+            PidLockResult::Acquired(l) => l,
+            PidLockResult::HeldByOther(_) => panic!("a stale PID file must not block start"),
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), std::process::id().to_string());
+        drop(lock);
 
-        // Our own PID is alive → reports another instance
-        let own = temp_pid("own");
-        fs::write(&own, std::process::id().to_string()).unwrap();
-        assert!(check_other_instance(&own), "a live PID must be detected");
+        // Garbage contents are overwritten too.
+        fs::write(&path, "not-a-pid-and-longer-than-a-pid").unwrap();
+        let lock = lock_pid_file(&path).unwrap();
+        assert!(matches!(lock, PidLockResult::Acquired(_)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), std::process::id().to_string());
+        drop(lock);
+        let _ = fs::remove_file(&path);
+    }
 
-        // Unreachable / garbage pid → not running
-        let stale = temp_pid("stale");
-        fs::write(&stale, "999999999").unwrap();
-        assert!(!check_other_instance(&stale));
-
-        let garbage = temp_pid("garbage");
-        fs::write(&garbage, "not-a-pid").unwrap();
-        assert!(!check_other_instance(&garbage));
-
-        for p in [own, stale, garbage, missing] {
-            let _ = fs::remove_file(p);
+    #[cfg(unix)]
+    #[test]
+    fn test_live_lock_blocks_second_instance() {
+        let path = temp_pid("held");
+        let _ = fs::remove_file(&path);
+        let first = lock_pid_file(&path).unwrap();
+        assert!(matches!(first, PidLockResult::Acquired(_)));
+        // flock locks belong to the open file description, so a second open
+        // in the same process conflicts just like another process would.
+        match lock_pid_file(&path).unwrap() {
+            PidLockResult::HeldByOther(pid) => assert_eq!(pid, Some(std::process::id())),
+            PidLockResult::Acquired(_) => panic!("a held lock must be detected"),
         }
+        drop(first);
+        assert!(matches!(lock_pid_file(&path).unwrap(), PidLockResult::Acquired(_)));
+        let _ = fs::remove_file(&path);
     }
 }

@@ -75,20 +75,22 @@ async fn async_main(args: Args, cfg: config::Config) -> anyhow::Result<()> {
     // mode with file logging also captures it).
     logging::log_config_summary(&cfg);
 
-    // Check for another nimbusdns instance
-    if cfg.misc.check_other_instance && daemon::check_other_instance(&cfg.files.pid_file) {
-        // Another instance is running — exit cleanly instead of crashing
-        // later with an opaque bind error on port 53/67/80.
-        anyhow::bail!("Another nimbusdns instance is already running (see {}). Exiting.", cfg.files.pid_file.display());
-    }
+    // Lock the PID file. The lock dies with the process, so a file left
+    // behind by a crash or power loss never blocks the next start.
+    let _pid_lock = match daemon::lock_pid_file(&cfg.files.pid_file)? {
+        daemon::PidLockResult::Acquired(lock) => Some(lock),
+        daemon::PidLockResult::HeldByOther(_) if cfg.misc.check_other_instance => {
+            // Exit cleanly instead of crashing later with an opaque bind
+            // error on port 53/67/80.
+            anyhow::bail!("Another nimbusdns instance is already running (see {}). Exiting.", cfg.files.pid_file.display());
+        }
+        daemon::PidLockResult::HeldByOther(_) => None,
+    };
 
     // Initialize database
     let db = database::Database::open(&cfg.database)
         .map_err(|e| anyhow::anyhow!("Database::open failed: {}", e))?;
     info!("Database initialized");
-
-    // Save PID file
-    daemon::save_pid(&cfg.files.pid_file)?;
 
     // Set process priority (nice)
     daemon::set_nice(cfg.misc.nice)?;
