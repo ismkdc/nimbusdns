@@ -294,6 +294,8 @@ struct VersionInfo {
     branch: String,
     hash: String,
     rust_version: String,
+    /// Result of the last GitHub release check (null until one succeeds).
+    update: Option<nimbus_core::update::UpdateStatus>,
 }
 
 #[derive(Serialize)]
@@ -812,6 +814,7 @@ async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         branch: "main".to_string(),
         hash: "rust-port".to_string(),
         rust_version: "1.96".to_string(),
+        update: nimbus_core::update::status(),
     })
 }
 

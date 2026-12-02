@@ -432,6 +432,10 @@ pub struct MiscConfig {
     /// Normalize CPU usage by core count
     #[serde(default = "default_true")]
     pub normalize_cpu: bool,
+
+    /// Check GitHub for a newer release (shown in the web panel)
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 /// Blocklist / blocking configuration
@@ -857,6 +861,7 @@ impl Default for MiscConfig {
             check_other_instance: true,
             enable_ipv6: true,
             normalize_cpu: true,
+            check_updates: true,
         }
     }
 }

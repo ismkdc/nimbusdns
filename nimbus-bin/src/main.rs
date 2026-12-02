@@ -146,6 +146,11 @@ async fn async_main(args: Args, cfg: config::Config) -> anyhow::Result<()> {
         );
     }
 
+    // Check GitHub for newer releases (shown in the panel)
+    if state.config.read().misc.check_updates {
+        nimbus_core::update::start(shutdown_rx.clone());
+    }
+
     // Signal handling
     let signals_task = signals::setup(shutdown_tx.clone(), reload_tx);
     tokio::spawn(signals_task);

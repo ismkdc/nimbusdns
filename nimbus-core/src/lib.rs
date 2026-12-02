@@ -18,6 +18,7 @@ pub mod capabilities;
 pub mod dhcp;
 pub mod oui;
 pub mod over_time;
+pub mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -103,6 +103,7 @@ const ICONS = {
   checkCircle: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/>',
   alertCircle: '<circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   cpu: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
@@ -419,6 +420,23 @@ function pager(offset, limit, total, act) {
     <button class="btn btn-sm btn-icon" data-act="${act}" data-dir="1" ${page >= pages ? 'disabled' : ''} aria-label="Next page">${icon('chevR')}</button></div>`;
 }
 
+// Update notice: the backend asks GitHub for the latest release; the panel
+// shows a banner on the overview (dismissable per version) and a link in the
+// sidebar until the update is installed.
+function updateInfo() {
+  const u = app.version?.update;
+  return u && u.update_available ? u : null;
+}
+function updateBanner() {
+  const u = updateInfo();
+  let dismissed = null;
+  try { dismissed = localStorage.getItem('nimbus.dismissedUpdate'); } catch {}
+  if (!u || dismissed === u.latest) return '';
+  return `<div class="banner info upd">${icon('download')}<div class="grow"><b>NimbusDNS ${esc(u.latest)} is available.</b> You are running ${esc(app.version.version)}. Pull the new image (or binary) and restart to update.</div>
+    <a class="btn btn-sm" href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">Release notes</a>
+    <button class="btn btn-sm btn-ghost btn-icon" data-act="update-dismiss" aria-label="Dismiss">${icon('x')}</button></div>`;
+}
+
 // ── Pages ───────────────────────────────────────────────────────────────────
 
 const pages = {};
@@ -429,6 +447,7 @@ pages.overview = {
   view: 'chart',
   render() {
     return `
+      <div id="ov-update">${updateBanner()}</div>
       <div class="grid grid-4" id="ov-tiles">${[0, 1, 2, 3].map(() => `<div class="card stat"><div class="skeleton" style="height:14px;width:50%"></div><div class="skeleton" style="height:28px;width:60%;margin-top:12px"></div></div>`).join('')}</div>
       <div class="card" style="margin-top:16px">
         <div class="card-head">
@@ -1188,7 +1207,11 @@ pages.settings = {
     if (!$('#st-about')) return;
     const v = ver.status === 'fulfilled' ? ver.value : {}, i = info.status === 'fulfilled' ? info.value : {};
     const row = (k, val) => `<div class="up-row"><div class="up-main muted">${k}</div><div class="num">${val}</div></div>`;
-    $('#st-about').innerHTML = row('Version', esc(v.version || '—')) + row('Host', `<span class="mono">${esc(i.hostname || '—')}</span>`) + row('Uptime', esc(fmtDuration(i.uptime_seconds)));
+    const u = v.update;
+    const latest = !u ? '<span class="muted">Not checked yet</span>'
+      : u.update_available ? `<a href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">${esc(u.latest)} available</a>`
+      : 'Up to date';
+    $('#st-about').innerHTML = row('Version', esc(v.version || '—')) + row('Latest release', latest) + row('Host', `<span class="mono">${esc(i.hostname || '—')}</span>`) + row('Uptime', esc(fmtDuration(i.uptime_seconds)));
   },
   actions: {
     'st-reset'() { pages.settings.fill(); },
@@ -1249,7 +1272,21 @@ const app = {
     if (!location.hash) location.replace('#/overview');
     this.route();
     this.refreshProtection();
-    api('/api/version', { auth: false }).then(v => { const el = $('#sb-ver'); if (el && v?.version) el.textContent = `v${v.version}`; }).catch(() => {});
+    this.loadVersion();
+    // The backend re-checks GitHub every 12 hours; pick that up in long-open tabs.
+    clearInterval(this.versionTimer);
+    this.versionTimer = setInterval(() => { if (!document.hidden) this.loadVersion(); }, 30 * 60 * 1000);
+  },
+
+  async loadVersion() {
+    try { this.version = await api('/api/version', { auth: false }); } catch { return; }
+    const el = $('#sb-ver');
+    if (el && this.version?.version) {
+      const u = updateInfo();
+      el.innerHTML = `v${esc(this.version.version)}` + (u ? ` · <a class="upd-link" href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">${esc(u.latest)} available</a>` : '');
+    }
+    const slot = $('#ov-update');
+    if (slot) slot.innerHTML = updateBanner();
   },
 
   sessionExpired() {
@@ -1388,6 +1425,12 @@ const app = {
         this.ready = false;
         this.current?.unmount?.();
         this.renderLogin();
+      },
+      'update-dismiss': () => {
+        const u = updateInfo();
+        try { if (u) localStorage.setItem('nimbus.dismissedUpdate', u.latest); } catch {}
+        const slot = $('#ov-update');
+        if (slot) slot.innerHTML = '';
       },
     };
     const fn = global[act] || this.current?.actions?.[act];
