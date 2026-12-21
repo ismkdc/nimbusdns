@@ -215,8 +215,6 @@ pub async fn serve(
                             tracing::warn!("Query retention cleanup error: {}", e);
                         }
                     }
-                    // Clean stale overTime client histories
-                    cleanup_state.app_state.over_time.cleanup_stale_clients();
                 }
                 _ = rx.changed() => {
                     tracing::info!("Cleanup task shutting down...");

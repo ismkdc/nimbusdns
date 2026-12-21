@@ -103,6 +103,12 @@ pub struct DnsConfig {
     #[serde(default = "default_cache_size")]
     pub cache_size: usize,
 
+    /// An answer that expired no longer ago than this (seconds) is served at
+    /// once while a new one is fetched in the background. 0 = wait for the
+    /// new answer; expired ones are then only used when upstreams fail.
+    #[serde(default = "default_serve_stale")]
+    pub serve_stale: u64,
+
     /// Enable query logging (default: true)
     #[serde(default = "default_true")]
     pub query_log: bool,
@@ -534,6 +540,10 @@ fn default_cache_size() -> usize {
     10_000
 }
 
+fn default_serve_stale() -> u64 {
+    3600
+}
+
 fn default_blocking_ip() -> std::net::IpAddr {
     "0.0.0.0".parse().unwrap()
 }
@@ -565,7 +575,12 @@ fn default_gravity_db() -> PathBuf {
     std::env::var("NIMBUS_database_gravity_db")
         .ok()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/nimbusdns/gravity.db"))
+        .unwrap_or_else(|| {
+            // Next to the query database, which lives on a volume in Docker.
+            // Before 0.7.1 the default was /etc: keep using a file there.
+            let old = PathBuf::from("/etc/nimbusdns/gravity.db");
+            if old.exists() { old } else { PathBuf::from("/var/lib/nimbusdns/gravity.db") }
+        })
 }
 
 fn default_nimbus_db() -> PathBuf {
@@ -880,6 +895,7 @@ impl Default for DnsConfig {
             blocking_mode: BlockingMode::default(),
             rate_limit: default_rate_limit(),
             cache_size: default_cache_size(),
+            serve_stale: default_serve_stale(),
             blocking_ip: default_blocking_ip(),
             query_log: true,
             query_retention: default_query_retention(),

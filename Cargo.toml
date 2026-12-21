@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT"
 authors = ["NimbusDNS contributors"]
@@ -17,6 +17,9 @@ authors = ["NimbusDNS contributors"]
 # -- Async runtime ------------------------------------------------------
 tokio = { version = "1.54.1", features = ["full"] }
 futures-util = "0.3.34"
+rand = "0.10.5"
+foldhash = "0.2.0"
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 
 # -- DNS (hickory - formerly trust-dns) ---------------------------------
 hickory-proto = "0.26.4"
@@ -79,7 +82,6 @@ reqwest = { version = "0.13.5", features = ["rustls"] }
 hostname = "0.4.2"
 
 # -- Networking ---------------------------------------------------------
-bytes = "1.12.2"
 socket2 = { version = "0.6.5", features = ["all"] }
 
 # -- DHCP --------------------------------------------------------------
@@ -87,7 +89,7 @@ dhcproto = "0.15.0"
 # atty = "0.2"  # deprecated, use std::io::IsTerminal
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = 3

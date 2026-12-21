@@ -3,12 +3,13 @@
 // =============================================================================
 // All blocking data is loaded into RAM at startup (and refreshed on SIGHUP/API).
 // This eliminates per-query SQLite queries and regex recompilation.
-// Uses: DashMap for exact matches, Vec<Regex> for patterns.
+// Uses: one hash map for all plain names and wildcards, Vec<Regex> for patterns.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use dashmap::DashSet;
-use parking_lot::RwLock;
+use foldhash::fast::RandomState;
+use parking_lot::{RwLock, RwLockReadGuard};
 use regex::Regex;
 use tracing::{info, warn};
 
@@ -17,157 +18,93 @@ pub mod fetcher;
 use crate::config::{BlockingMode, Config};
 use crate::database::gravity::GravityDb;
 
+/// What the lists say about one name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// On the allowlist
+    Allow = 1,
+    /// On the denylist
+    Deny = 2,
+    /// On an adlist
+    Gravity = 4,
+    /// `*.name` on an adlist: covers the name and everything below it
+    Wildcard = 8,
+}
+
 /// In-memory blocking list loaded from the gravity database
+#[derive(Default)]
 pub struct BlockingLists {
-    /// Exact allowlisted domains (type = 0)
-    allowlist_exact: DashSet<String>,
-    /// Exact denylisted domains (type = 1)
-    denylist_exact: DashSet<String>,
+    /// The rules (as bits) for each name, so one lookup tells everything
+    rules: HashMap<Box<str>, u8, RandomState>,
     /// Pre-compiled allowlist regex patterns (type = 2)
     allowlist_regex: Vec<Regex>,
     /// Pre-compiled denylist regex patterns (type = 3)
     denylist_regex: Vec<Regex>,
-    /// Exact gravity/blocked domains (from adlists)
-    gravity_exact: DashSet<String>,
-    /// Wildcard gravity entries (`*.example.com`) — O(labels) matching
-    wildcard_deny: WildcardMatcher,
-    /// Statistics
+    wildcards: usize,
+    /// Everything that blocks: adlists, wildcards, denylist and its patterns
     total_blocked: usize,
     adlist_count: usize,
 }
 
-/// O(labels) wildcard domain matcher for `*.suffix` entries.
-/// Stores reversed suffixes; `is_match` checks each label boundary of the
-/// reversed query name against the set (hash lookup per boundary).
-#[derive(Default)]
-pub struct WildcardMatcher {
-    suffixes: DashSet<String>,
+/// A name as it is looked up: lower case, ASCII (names with other letters are
+/// queried as `xn--…`), no final dot.
+fn normalize(domain: &str) -> String {
+    let domain = domain.trim().trim_end_matches('.');
+    if !domain.is_ascii()
+        && let Ok(name) = hickory_proto::rr::Name::from_utf8(domain)
+    {
+        return name.to_ascii().trim_end_matches('.').to_ascii_lowercase();
+    }
+    domain.to_ascii_lowercase()
 }
 
-impl WildcardMatcher {
-    /// Add a `*.suffix` or `*suffix` pattern (e.g. `*.example.com`, `*example.com`).
-    /// The suffix itself also matches (apex), matching the previous regex behavior.
-    /// Returns whether it was new.
-    pub fn insert(&self, pattern: &str) -> bool {
-        self.suffixes.insert(Self::reversed(pattern))
-    }
-
-    /// Remove a pattern added with `insert`. Returns whether it was present.
-    pub fn remove(&self, pattern: &str) -> bool {
-        self.suffixes.remove(&Self::reversed(pattern)).is_some()
-    }
-
-    fn reversed(pattern: &str) -> String {
-        let trimmed = pattern.trim();
-        let suffix = trimmed
-            .strip_prefix("*.")
-            .or_else(|| trimmed.strip_prefix('*'))
-            .unwrap_or(trimmed);
-        let mut labels: Vec<String> = suffix
-            .split('.')
-            .map(|label| label.to_lowercase())
-            .collect();
-        labels.reverse();
-        labels.join(".")
-    }
-
-    /// Check whether `domain` (already lowercased) matches any stored wildcard.
-    pub fn is_match(&self, domain_lower: &str) -> bool {
-        let mut labels: Vec<&str> = domain_lower.split('.').collect();
-        labels.reverse();
-        let mut current = String::new();
-        for (i, label) in labels.iter().enumerate() {
-            if i > 0 {
-                current.push('.');
-            }
-            current.push_str(label);
-            if self.suffixes.contains(&current) {
-                return true;
-            }
-        }
-        false
+/// An adlist entry: a name, or `*.name` / `*name` for a wildcard.
+fn adlist_rule(entry: &str) -> (Rule, &str) {
+    let entry = entry.trim();
+    match entry.strip_prefix('*') {
+        Some(name) => (Rule::Wildcard, name.strip_prefix('.').unwrap_or(name)),
+        None => (Rule::Gravity, entry),
     }
 }
 
 impl BlockingLists {
     /// Load all blocking data from the gravity database
     pub fn load(gravity: &GravityDb) -> Result<Self, crate::database::DatabaseError> {
-        info!("Loading blocking lists into memory...");
+        let regexes = |kind, what| -> Result<Vec<Regex>, crate::database::DatabaseError> {
+            let compile = |p: String| {
+                let re = Self::compile_regex(&p);
+                if re.is_none() {
+                    warn!("Invalid {} regex pattern: {}", what, p);
+                }
+                re
+            };
+            Ok(gravity.get_domainlist_by_type(kind)?.into_iter().filter_map(compile).collect())
+        };
 
-        let allowlist_exact = DashSet::new();
-        let denylist_exact = DashSet::new();
-        let mut allowlist_regex = Vec::new();
-        let mut denylist_regex = Vec::new();
-        let gravity_exact = DashSet::new();
-
-        // Load exact allowlist (type = 0)
-        let allowlist_domains = gravity.get_domainlist_by_type(0)?;
-        for domain in allowlist_domains {
-            allowlist_exact.insert(domain.to_lowercase());
+        let mut lists = Self {
+            allowlist_regex: regexes(2, "allowlist")?,
+            denylist_regex: regexes(3, "denylist")?,
+            adlist_count: gravity.adlist_count()? as usize,
+            ..Default::default()
+        };
+        // Count deny regexes in the total so the metric shown by the API
+        // matches what actually blocks (B8).
+        lists.total_blocked = lists.denylist_regex.len();
+        for domain in gravity.get_domainlist_by_type(0)? {
+            lists.add_allow_domain(&domain);
         }
-        info!("Loaded {} allowlist entries", allowlist_exact.len());
-
-        // Load exact denylist (type = 1)
-        let denylist_domains = gravity.get_domainlist_by_type(1)?;
-        for domain in denylist_domains {
-            denylist_exact.insert(domain.to_lowercase());
+        for domain in gravity.get_domainlist_by_type(1)? {
+            lists.add_deny_domain(&domain);
         }
-        info!("Loaded {} denylist entries", denylist_exact.len());
-
-        // Load regex allowlist patterns (type = 2)
-        let allow_patterns = gravity.get_domainlist_by_type(2)?;
-        for p in allow_patterns {
-            match Self::compile_regex(&p) {
-                Some(re) => allowlist_regex.push(re),
-                None => warn!("Invalid allowlist regex pattern: {}", p),
-            }
+        let domains = gravity.get_all_gravity_domains()?;
+        lists.rules.reserve(domains.len());
+        for domain in &domains {
+            lists.add_gravity_domain(domain);
         }
-        info!("Loaded {} allowlist regex patterns", allowlist_regex.len());
-
-        // Load regex denylist patterns (type = 3)
-        let deny_patterns = gravity.get_domainlist_by_type(3)?;
-        for p in deny_patterns {
-            match Self::compile_regex(&p) {
-                Some(re) => denylist_regex.push(re),
-                None => warn!("Invalid denylist regex pattern: {}", p),
-            }
-        }
-        info!("Loaded {} denylist regex patterns", denylist_regex.len());
-
-        // Load gravity (all blocked domains from adlists)
-        let wildcard_deny = WildcardMatcher::default();
-        let gravity_domains = gravity.get_all_gravity_domains()?;
-        let mut wildcard_count = 0;
-        for domain in gravity_domains {
-            let trimmed = domain.trim();
-            if trimmed.starts_with("*.") || trimmed.starts_with('*') {
-                // Wildcard - store in O(labels) matcher (not regex)
-                wildcard_deny.insert(trimmed);
-                wildcard_count += 1;
-            } else {
-                gravity_exact.insert(trimmed.to_lowercase());
-            }
-        }
-        info!("Loaded {} gravity domains ({} exact, {} wildcard)",
-            gravity_exact.len() + wildcard_count, gravity_exact.len(), wildcard_count);
-
-        // Count wildcards and deny regexes in the total so the metric shown
-        // by the API matches what actually blocks (B8).
-        let total_blocked = gravity_exact.len() + denylist_exact.len() + wildcard_count + denylist_regex.len();
-        let adlist_count = gravity.adlist_count()? as usize;
-
-        info!("Blocking lists loaded ({} total blocked, {} adlists)", total_blocked, adlist_count);
-
-        Ok(Self {
-            allowlist_exact,
-            denylist_exact,
-            allowlist_regex,
-            denylist_regex,
-            gravity_exact,
-            wildcard_deny,
-            total_blocked,
-            adlist_count,
-        })
+        info!("Blocking lists loaded ({} total blocked, {} wildcards, {} regex patterns, {} adlists)",
+            lists.total_blocked, lists.wildcards,
+            lists.allowlist_regex.len() + lists.denylist_regex.len(), lists.adlist_count);
+        Ok(lists)
     }
 
     /// Compile a regex pattern safely, returns None on invalid patterns.
@@ -215,46 +152,47 @@ impl BlockingLists {
         Some(re)
     }
 
-    /// Check if a domain is blocked
+    /// Check if a domain is blocked, in any spelling
     pub fn check_blocked(&self, domain: &str) -> BlockingDecision {
-        // Strip trailing dot (FQDN) and lowercase for consistent matching
-        let domain_lower = domain.trim_end_matches('.').to_lowercase();
+        self.decide(&normalize(domain))
+    }
 
-        // 1. Check exact allowlist (fastest)
-        if self.allowlist_exact.contains(&domain_lower) {
-            return BlockingDecision::Allowlisted;
+    /// Whether `domain` is blocked. It must be lower case, without final dot.
+    pub fn is_blocked(&self, domain: &str) -> bool {
+        self.decide(domain).is_blocked()
+    }
+
+    fn decide(&self, domain: &str) -> BlockingDecision {
+        let rules = self.rules.get(domain).copied().unwrap_or(0);
+        let has = |rule: Rule| rules & rule as u8 != 0;
+        // The allowlist wins over everything, plain names go before patterns.
+        if has(Rule::Allow) || self.allowlist_regex.iter().any(|re| re.is_match(domain)) {
+            BlockingDecision::Allowlisted
+        } else if has(Rule::Deny) {
+            BlockingDecision::Blocked("exact")
+        } else if has(Rule::Gravity) {
+            BlockingDecision::Blocked("gravity")
+        } else if has(Rule::Wildcard) || self.below_wildcard(domain) {
+            BlockingDecision::Blocked("wildcard")
+        } else if self.denylist_regex.iter().any(|re| re.is_match(domain)) {
+            BlockingDecision::BlockedByRegex
+        } else {
+            BlockingDecision::NotBlocked
         }
+    }
 
-        // 2. Check regex allowlist (all patterns compiled with (?i) for case-insensitivity)
-        for re in &self.allowlist_regex {
-            if re.is_match(&domain_lower) {
-                return BlockingDecision::Allowlisted;
+    /// Whether a wildcard covers one of the names above `domain`.
+    fn below_wildcard(&self, mut domain: &str) -> bool {
+        if self.wildcards == 0 {
+            return false;
+        }
+        while let Some((_, parent)) = domain.split_once('.') {
+            if self.rules.get(parent).is_some_and(|rules| rules & Rule::Wildcard as u8 != 0) {
+                return true;
             }
+            domain = parent;
         }
-
-        // 3. Check exact denylist (O(1)) before regex scans
-        if self.denylist_exact.contains(&domain_lower) {
-            return BlockingDecision::Blocked("exact".into());
-        }
-
-        // 4. Check gravity exact (largest set, O(1)) before regex scans
-        if self.gravity_exact.contains(&domain_lower) {
-            return BlockingDecision::Blocked("gravity".into());
-        }
-
-        // 5. Check wildcard gravity (O(labels) hash lookups)
-        if self.wildcard_deny.is_match(&domain_lower) {
-            return BlockingDecision::Blocked("wildcard".into());
-        }
-
-        // 6. Check denylist regex patterns (raw /pattern/ entries only)
-        for re in &self.denylist_regex {
-            if re.is_match(&domain_lower) {
-                return BlockingDecision::BlockedByRegex;
-            }
-        }
-
-        BlockingDecision::NotBlocked
+        false
     }
 
     pub fn total_blocked(&self) -> u64 {
@@ -270,50 +208,64 @@ impl BlockingLists {
     // don't reload the entire gravity list (100k+ rows) per change (C2).
     // =====================================================================
 
+    fn add(&mut self, domain: &str, rule: Rule) {
+        let rules = self.rules.entry(normalize(domain).into()).or_default();
+        if *rules & rule as u8 != 0 {
+            return;
+        }
+        *rules |= rule as u8;
+        self.wildcards += usize::from(rule == Rule::Wildcard);
+        self.total_blocked += usize::from(rule != Rule::Allow);
+    }
+
+    fn remove(&mut self, domain: &str, rule: Rule) {
+        let domain = normalize(domain);
+        let Some(rules) = self.rules.get_mut(&*domain) else { return };
+        if *rules & rule as u8 == 0 {
+            return;
+        }
+        *rules &= !(rule as u8);
+        if *rules == 0 {
+            self.rules.remove(&*domain);
+        }
+        self.wildcards -= usize::from(rule == Rule::Wildcard);
+        self.total_blocked -= usize::from(rule != Rule::Allow);
+    }
+
     pub fn add_allow_domain(&mut self, domain: &str) {
-        self.allowlist_exact.insert(domain.trim().to_lowercase());
+        self.add(domain, Rule::Allow);
     }
 
     pub fn remove_allow_domain(&mut self, domain: &str) {
-        self.allowlist_exact.remove(&domain.trim().to_lowercase());
+        self.remove(domain, Rule::Allow);
     }
 
     pub fn add_deny_domain(&mut self, domain: &str) {
-        let d = domain.trim().to_lowercase();
-        if self.denylist_exact.insert(d) {
-            self.total_blocked += 1;
-        }
+        self.add(domain, Rule::Deny);
     }
 
     pub fn remove_deny_domain(&mut self, domain: &str) {
-        if self.denylist_exact.remove(&domain.trim().to_lowercase()).is_some() {
-            self.total_blocked = self.total_blocked.saturating_sub(1);
-        }
+        self.remove(domain, Rule::Deny);
     }
 
-    pub fn add_gravity_domain(&mut self, domain: &str) {
-        let d = domain.trim().to_lowercase();
-        let added = if d.starts_with('*') { self.wildcard_deny.insert(&d) } else { self.gravity_exact.insert(d) };
-        if added {
-            self.total_blocked += 1;
-        }
+    pub fn add_gravity_domain(&mut self, entry: &str) {
+        let (rule, domain) = adlist_rule(entry);
+        self.add(domain, rule);
     }
 
-    pub fn remove_gravity_domain(&mut self, domain: &str) {
-        let d = domain.trim().to_lowercase();
-        let removed = if d.starts_with('*') { self.wildcard_deny.remove(&d) } else { self.gravity_exact.remove(&d).is_some() };
-        if removed {
-            self.total_blocked = self.total_blocked.saturating_sub(1);
-        }
+    pub fn remove_gravity_domain(&mut self, entry: &str) {
+        let (rule, domain) = adlist_rule(entry);
+        self.remove(domain, rule);
     }
 }
 
 /// Result of a domain blocking check (matches original GravityDb::BlockingDecision)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingDecision {
     NotBlocked,
     Allowlisted,
-    Blocked(String),
+    /// By which list
+    Blocked(&'static str),
     BlockedByRegex,
 }
 
@@ -357,7 +309,12 @@ impl BlockingEngine {
 
     /// Check if a domain should be blocked - O(1) for exact, O(n) for regex
     pub fn is_blocked(&self, domain: &str) -> bool {
-        self.lists.read().check_blocked(domain).is_blocked()
+        self.read().check_blocked(domain).is_blocked()
+    }
+
+    /// The lists, locked for a batch of lookups
+    pub fn read(&self) -> RwLockReadGuard<'_, BlockingLists> {
+        self.lists.read()
     }
 
     pub fn stats(&self) -> BlockingStats {
@@ -369,7 +326,7 @@ impl BlockingEngine {
         }
     }
 
-    /// Get the inner lists for direct use in QueryRouter
+    /// Get the inner lists, for single-domain changes
     pub fn lists(&self) -> Arc<RwLock<BlockingLists>> {
         self.lists.clone()
     }
@@ -388,7 +345,7 @@ mod tests {
 
     #[test]
     fn test_blocking_decision() {
-        assert!(BlockingDecision::Blocked("test".into()).is_blocked());
+        assert!(BlockingDecision::Blocked("test").is_blocked());
         assert!(BlockingDecision::BlockedByRegex.is_blocked());
         assert!(!BlockingDecision::NotBlocked.is_blocked());
         assert!(!BlockingDecision::Allowlisted.is_blocked());
@@ -439,63 +396,24 @@ mod tests {
     }
 
     #[test]
-    fn test_wildcard_matcher_basics() {
-        let m = WildcardMatcher::default();
-        m.insert("*.example.com");
-        assert!(m.is_match("sub.example.com"));
-        assert!(m.is_match("example.com"));
-        assert!(!m.is_match("notexample.com"));
-        assert!(!m.is_match("x.notexample.com"));
+    fn test_wildcards() {
+        for (pattern, matches, others) in [
+            ("*.example.com", vec!["sub.example.com", "a.b.example.com", "example.com"], vec!["notexample.com", "x.notexample.com", "example.com.evil.com"]),
+            ("*Foo.COM", vec!["foo.com", "sub.foo.com"], vec!["xfoo.com", "foo.com.evil.net"]),
+            ("*.deep.example.co.uk", vec!["a.deep.example.co.uk", "deep.example.co.uk"], vec!["example.co.uk", "deep.example.co", "uk", ""]),
+        ] {
+            let lists = lists_with(&[], &[], &[], &[pattern]);
+            assert!(matches.iter().all(|d| lists.is_blocked(d)), "{pattern}");
+            assert!(!others.iter().any(|d| lists.is_blocked(d)), "{pattern}");
+        }
     }
 
     #[test]
-    fn test_wildcard_matcher_multiple() {
-        let m = WildcardMatcher::default();
-        m.insert("*.tracker.io");
-        m.insert("*.ads.cn");
-        assert!(m.is_match("a.b.tracker.io"));
-        assert!(m.is_match("deep.ads.cn"));
-        assert!(!m.is_match("tracker.io.evil.com"));
-        assert!(!m.is_match("safe.io"));
-    }
-
-    #[test]
-    fn test_wildcard_matcher_bare_star() {
-        let m = WildcardMatcher::default();
-        m.insert("*foo.com");
-        assert!(m.is_match("foo.com"), "apex should match *foo.com");
-        assert!(m.is_match("sub.foo.com"), "subdomain should match *foo.com");
-        assert!(!m.is_match("xfoo.com"), "should NOT match *foo.com");
-        assert!(!m.is_match("other.foo.com.evil.com"), "should NOT match *foo.com");
-    }
-
-    #[test]
-    fn test_wildcard_matcher_mixed_case() {
-        let m = WildcardMatcher::default();
-        m.insert("*.Example.COM");
-        assert!(m.is_match("sub.example.com"), "mixed-case pattern should match lowercased query");
-    }
-
-    #[test]
-    fn test_wildcard_matcher_bare_star_mixed_case() {
-        // Cross-product: bare `*` + mixed case in one pattern
-        let m = WildcardMatcher::default();
-        m.insert("*Foo.COM");
-        assert!(m.is_match("foo.com"), "apex should match *Foo.COM");
-        assert!(m.is_match("sub.foo.com"), "subdomain should match *Foo.COM");
-        assert!(!m.is_match("xfoo.com"), "should NOT match *Foo.COM");
-        assert!(!m.is_match("foo.com.evil.net"), "should NOT match *Foo.COM");
-    }
-
-    #[test]
-    fn test_wildcard_matcher_multi_label_suffix() {
-        // Multi-label suffix: *.deep.example.co.uk
-        let m = WildcardMatcher::default();
-        m.insert("*.deep.example.co.uk");
-        assert!(m.is_match("a.deep.example.co.uk"));
-        assert!(m.is_match("deep.example.co.uk"), "apex of the pattern suffix matches");
-        assert!(!m.is_match("example.co.uk"));
-        assert!(!m.is_match("deep.example.co"));
+    fn test_international_names_match_in_either_form() {
+        for form in ["b\u{fc}cher.example", "B\u{dc}CHER.example.", "xn--bcher-kva.example"] {
+            let lists = lists_with(&[], &[], &[form], &[]);
+            assert!(lists.is_blocked("xn--bcher-kva.example"), "{form}");
+        }
     }
 
     // -- check_blocked integration: wildcard + ordering semantics ---------
@@ -506,33 +424,18 @@ mod tests {
         gravity_domains: &[&str],
         wildcard: &[&str],
     ) -> BlockingLists {
-        let allowlist_exact: DashSet<String> = DashSet::new();
-        for d in allow_exact { allowlist_exact.insert(d.to_lowercase()); }
-        let denylist_exact: DashSet<String> = DashSet::new();
-        for d in deny_exact { denylist_exact.insert(d.to_lowercase()); }
-        let gravity_exact: DashSet<String> = DashSet::new();
-        for d in gravity_domains { gravity_exact.insert(d.to_lowercase()); }
-        let wildcard_deny = WildcardMatcher::default();
-        for w in wildcard { wildcard_deny.insert(w); }
-        // Match production `BlockingLists::load`: wildcards + deny regexes count
-        let total_blocked = gravity_exact.len() + denylist_exact.len() + wildcard.len();
-        BlockingLists {
-            allowlist_exact,
-            denylist_exact,
-            allowlist_regex: Vec::new(),
-            denylist_regex: Vec::new(),
-            gravity_exact,
-            wildcard_deny,
-            total_blocked,
-            adlist_count: 0,
-        }
+        let mut lists = BlockingLists::default();
+        allow_exact.iter().for_each(|d| lists.add_allow_domain(d));
+        deny_exact.iter().for_each(|d| lists.add_deny_domain(d));
+        gravity_domains.iter().chain(wildcard).for_each(|d| lists.add_gravity_domain(d));
+        lists
     }
 
     #[test]
     fn test_check_blocked_wildcard_blocks_subdomains() {
         let lists = lists_with(&[], &[], &[], &["*.ads.example.com"]);
-        assert_eq!(lists.check_blocked("ads.example.com"), BlockingDecision::Blocked("wildcard".into()));
-        assert_eq!(lists.check_blocked("banner.ads.example.com"), BlockingDecision::Blocked("wildcard".into()));
+        assert_eq!(lists.check_blocked("ads.example.com"), BlockingDecision::Blocked("wildcard"));
+        assert_eq!(lists.check_blocked("banner.ads.example.com"), BlockingDecision::Blocked("wildcard"));
         assert_eq!(lists.check_blocked("safe.example.com"), BlockingDecision::NotBlocked);
         // total_blocked must include the wildcard (B8)
         assert_eq!(lists.total_blocked(), 1);
@@ -551,7 +454,7 @@ mod tests {
         let mut lists = lists_with(&[], &[], &[], &[]);
         // Add a deny domain → blocked, total increments
         lists.add_deny_domain("ads.example.com");
-        assert_eq!(lists.check_blocked("ads.example.com"), BlockingDecision::Blocked("exact".into()));
+        assert_eq!(lists.check_blocked("ads.example.com"), BlockingDecision::Blocked("exact"));
         assert_eq!(lists.total_blocked(), 1);
         // Remove → unblocked, total decrements
         lists.remove_deny_domain("ads.example.com");
@@ -563,7 +466,7 @@ mod tests {
     fn test_delta_gravity_add_remove() {
         let mut lists = lists_with(&[], &[], &[], &[]);
         lists.add_gravity_domain("tracker.example.com");
-        assert_eq!(lists.check_blocked("tracker.example.com"), BlockingDecision::Blocked("gravity".into()));
+        assert_eq!(lists.check_blocked("tracker.example.com"), BlockingDecision::Blocked("gravity"));
         assert_eq!(lists.total_blocked(), 1);
         lists.remove_gravity_domain("tracker.example.com");
         assert_eq!(lists.check_blocked("tracker.example.com"), BlockingDecision::NotBlocked);
@@ -579,7 +482,7 @@ mod tests {
         assert_eq!(lists.check_blocked("blocked.example.com"), BlockingDecision::Allowlisted);
         // Remove from allowlist → blocked again
         lists.remove_allow_domain("blocked.example.com");
-        assert_eq!(lists.check_blocked("blocked.example.com"), BlockingDecision::Blocked("exact".into()));
+        assert_eq!(lists.check_blocked("blocked.example.com"), BlockingDecision::Blocked("exact"));
     }
 
     #[test]
@@ -593,7 +496,7 @@ mod tests {
     fn test_check_blocked_gravity_exact_blocks_before_deny_regex() {
         // gravity exact hit is reported before any regex scan (exact-first order)
         let lists = lists_with(&[], &[], &["tracker.example.com"], &[]);
-        assert_eq!(lists.check_blocked("tracker.example.com"), BlockingDecision::Blocked("gravity".into()));
+        assert_eq!(lists.check_blocked("tracker.example.com"), BlockingDecision::Blocked("gravity"));
         assert_eq!(lists.check_blocked("tracker.example.net"), BlockingDecision::NotBlocked);
     }
 
@@ -601,7 +504,7 @@ mod tests {
     fn test_check_blocked_order_deny_exact_before_gravity() {
         // deny-exact reported before gravity-exact when both match
         let lists = lists_with(&[], &["both.example.com"], &["both.example.com"], &[]);
-        assert_eq!(lists.check_blocked("both.example.com"), BlockingDecision::Blocked("exact".into()));
+        assert_eq!(lists.check_blocked("both.example.com"), BlockingDecision::Blocked("exact"));
     }
 
     // ── reload: picks up new gravity domains from the DB ──────────────────

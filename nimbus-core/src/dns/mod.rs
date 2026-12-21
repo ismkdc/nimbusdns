@@ -8,6 +8,7 @@ mod forwarder;
 mod listener;
 mod resolver;
 mod router;
+mod udp;
 mod wire;
 
 use std::sync::Arc;
@@ -15,10 +16,10 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::info;
 
-pub use forwarder::DnsForwarder;
-pub use cache::DnsCache;
 pub use dot::{DotError, DotManager};
-pub use router::QueryRouter;
+
+use cache::DnsCache;
+use router::QueryRouter;
 
 use crate::AppState;
 use crate::DnsHandle;
@@ -53,21 +54,6 @@ pub async fn start(
     // Initialize DNS cache (after releasing config lock)
     let cache = Arc::new(DnsCache::new(cache_entries));
 
-    // Periodically drop entries too old to be served even as stale answers.
-    {
-        let cache = cache.clone();
-        let mut shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut sweep = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = sweep.tick() => { cache.purge_dead(); }
-                    _ = shutdown.changed() => break,
-                }
-            }
-        });
-    }
-
     // Initialize query router
     let router = Arc::new(QueryRouter::new(
         state.clone(),
@@ -75,6 +61,24 @@ pub async fn start(
         dot_manager.clone(),
         blocking.clone(),
     ));
+
+    // Upkeep: drop entries too old to be served even as stale answers, etc.
+    {
+        let (cache, router) = (cache.clone(), router.clone());
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut sweep = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = sweep.tick() => {
+                        cache.purge_dead();
+                        router.maintain();
+                    }
+                    _ = shutdown.changed() => break,
+                }
+            }
+        });
+    }
 
     // Start DNS listener with graceful shutdown support
     listener::start(bind_addr, router.clone(), max_concurrent_queries, max_concurrent_per_client, shutdown_rx.clone()).await?;

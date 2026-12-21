@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
@@ -29,7 +30,10 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// TCP connect timeout. Without it a blackholed SYN blocks the connection
 /// task for the kernel's full SYN retry period (~2 minutes on Linux).
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CHANNEL_BOUND: usize = 128;
+const CHANNEL_BOUND: usize = 1024;
+/// Queries waiting at the same time go out in one write (and TLS record).
+const MAX_WRITE_BATCH: usize = 64;
+const READ_BUFFER: usize = 16 * 1024;
 /// Close a connection that has carried no traffic for this long. NATs
 /// (CGNAT in particular) silently drop idle TCP mappings, so a connection
 /// kept open across a quiet period is often dead by the time the next query
@@ -57,7 +61,7 @@ const MAX_CLOSED_RETRIES: usize = 1;
 /// A query in the DoT pipeline
 struct DotQuery {
     /// Wire-format query ([2-byte len][DNS message])
-    data: bytes::Bytes,
+    data: Vec<u8>,
     /// Send response back to caller
     reply_tx: tokio::sync::oneshot::Sender<Result<Vec<u8>, DotError>>,
 }
@@ -140,7 +144,7 @@ impl DotManager {
                 wire.extend_from_slice(query);
 
                 let dot_query = DotQuery {
-                    data: bytes::Bytes::from(wire),
+                    data: wire.clone(),
                     reply_tx,
                 };
 
@@ -166,7 +170,6 @@ impl DotManager {
                 };
 
                 let deadline = tokio::time::Instant::now() + timeout;
-                let wire = dot_query.data.clone();
                 let mut pending = Some((dot_query, reply_rx));
 
                 // A query written to a connection that then turns out to be
@@ -273,8 +276,6 @@ async fn tls_connection_task(
     address: SocketAddr,
     mut query_rx: mpsc::Receiver<DotQuery>,
 ) {
-    use tokio::io::AsyncWriteExt;
-
     info!("DoT task started for {}", address);
     let mut backoff = BACKOFF_MIN;
     // A query received while a connection was being torn down, not yet sent.
@@ -333,7 +334,8 @@ async fn tls_connection_task(
 
         // The reader owns the read half in its own task and is never
         // cancelled mid-message, which would desync the TLS stream.
-        let (mut reader, mut writer) = tokio::io::split(tls);
+        let (reader, mut writer) = tokio::io::split(tls);
+        let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
         let pending_rd = pending.clone();
         let last_read_rd = last_read.clone();
         let mut reader_handle = tokio::spawn(async move {
@@ -370,6 +372,7 @@ async fn tls_connection_task(
         // When the liveness probe was written, while one is unanswered.
         let mut probe_sent: Option<Instant> = None;
         let mut next = Some(first);
+        let mut batch = Vec::new();
 
         let reason = loop {
             let query = match next.take() {
@@ -434,40 +437,35 @@ async fn tls_connection_task(
                 },
             };
 
-            // Wire format: [2-byte length][DNS message]; DNS ID at bytes 2-3
-            let mut data = query.data.to_vec();
-            if data.len() < 4 {
-                let _ = query.reply_tx.send(Err(DotError::ConnectionClosed));
+            batch.clear();
+            {
+                let mut map = pending.lock();
+                let mut query = Some(query);
+                let mut count = 0;
+                while let Some(q) = query.take() {
+                    // Registered BEFORE writing, so a very fast response
+                    // still finds its entry.
+                    enqueue(q, &mut map, &mut batch);
+                    count += 1;
+                    if count < MAX_WRITE_BATCH {
+                        query = query_rx.try_recv().ok();
+                    }
+                }
+            }
+            if batch.is_empty() {
                 continue;
             }
-            if query.reply_tx.is_closed() {
-                continue; // caller gave up while the query was queued
-            }
-            let original_dns_id = u16::from_be_bytes([data[2], data[3]]);
-            let conn_id = {
-                let mut map = pending.lock();
-                // Skip IDs still in flight so a wrapped counter can never
-                // clobber a live entry.
-                let conn_id = unique_conn_id(&map, &NEXT_ID);
-                data[2] = (conn_id >> 8) as u8;
-                data[3] = conn_id as u8;
-                // Register BEFORE writing so a very fast response still
-                // finds its entry.
-                map.insert(conn_id, PendingEntry {
-                    reply_tx: query.reply_tx,
-                    original_dns_id,
-                    sent_at: Instant::now(),
-                });
-                conn_id
+            let written = async {
+                writer.write_all(&batch).await?;
+                writer.flush().await
             };
-            if let Err(e) = writer.write_all(&data).await {
-                // The entry stays pending and is failed with ConnectionClosed
-                // below, so the caller resends it on a fresh connection.
+            if let Err(e) = written.await {
+                // The entries stay pending and are failed with ConnectionClosed
+                // below, so the callers resend them on a fresh connection.
                 debug!("DoT write failed for {}: {}", address, e);
                 break "write failed";
             }
             last_write = Instant::now();
-            debug!("DoT sent query id={} to {}", conn_id, address);
         };
 
         debug!("DoT connection to {} closed: {}", address, reason);
@@ -477,6 +475,27 @@ async fn tls_connection_task(
         reader_handle.abort();
         fail_all_pending(&pending);
     }
+}
+
+/// Register `query` as pending and append it to `out` under an ID that is
+/// unique on this connection.
+fn enqueue(query: DotQuery, pending: &mut HashMap<u16, PendingEntry>, out: &mut Vec<u8>) {
+    // Wire format: [2-byte length][DNS message]; DNS ID at bytes 2-3
+    let Some(&[_, _, hi, lo]) = query.data.first_chunk() else { return };
+    if query.reply_tx.is_closed() {
+        return; // caller gave up while the query was queued
+    }
+    // Skip IDs still in flight so a wrapped counter can never clobber a live
+    // entry.
+    let id = unique_conn_id(pending, &NEXT_ID);
+    out.extend_from_slice(&query.data);
+    let at = out.len() - query.data.len() + 2;
+    out[at..at + 2].copy_from_slice(&id.to_be_bytes());
+    pending.insert(id, PendingEntry {
+        reply_tx: query.reply_tx,
+        original_dns_id: u16::from_be_bytes([hi, lo]),
+        sent_at: Instant::now(),
+    });
 }
 
 /// Reason a connection is torn down after an unanswered liveness probe.
@@ -517,7 +536,7 @@ fn load_native_roots(root_store: &mut rustls::RootCertStore) {
 
 /// Connect TCP + perform TLS handshake
 async fn connect_tls(
-    tls_config: &ClientConfig,
+    tls_config: &Arc<ClientConfig>,
     server_name: &ServerName<'static>,
     address: &SocketAddr,
 ) -> Result<tokio_rustls::TlsStream<TcpStream>, DotError> {
@@ -527,7 +546,7 @@ async fn connect_tls(
     // Queries are small and pipelined: don't let Nagle hold one back
     // waiting for the ACK of the previous one.
     let _ = tcp.set_nodelay(true);
-    let connector = TlsConnector::from(Arc::new(tls_config.clone()));
+    let connector = TlsConnector::from(tls_config.clone());
     let tls = tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
         connector.connect(server_name.clone(), tcp),
@@ -542,10 +561,8 @@ async fn connect_tls(
 
 /// Read a DNS response from TLS stream: [2-byte len][payload]
 async fn read_dns_response(
-    reader: &mut tokio::io::ReadHalf<tokio_rustls::TlsStream<TcpStream>>,
+    reader: &mut (impl AsyncRead + Unpin),
 ) -> Result<Vec<u8>, DotError> {
-    use tokio::io::AsyncReadExt;
-
     let mut len_buf = [0u8; 2];
     reader.read_exact(&mut len_buf).await?;
     let response_len = u16::from_be_bytes(len_buf) as usize;

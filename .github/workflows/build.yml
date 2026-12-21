@@ -204,7 +204,7 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
           repository: ismkdc/nimbusdns
-          short-description: "Rust DNS-over-TLS server with web panel, DHCP, ad blocking, and admin auth"
+          short-description: "Private, ad-free DNS for your network: DNS-over-TLS, ad blocking, DHCP and a web panel"
           readme-filepath: ./README.md
 
   # -- Create GitHub Release --------------------------------------------

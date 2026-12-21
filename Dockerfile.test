@@ -16,7 +16,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/nimbusdns /usr/bin/nimbusdns
 # No config in the image: it would hide a nimbus.toml that a user has mounted.
-ENV NIMBUS_database_gravity_db=/var/lib/nimbusdns/gravity.db
 
 EXPOSE 53/udp 53/tcp 80/tcp 67/udp
 ENTRYPOINT ["/usr/bin/nimbusdns"]

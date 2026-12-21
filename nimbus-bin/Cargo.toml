@@ -19,4 +19,5 @@ tracing.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
+mimalloc.workspace = true
 parking_lot.workspace = true

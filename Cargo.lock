@@ -1177,6 +1177,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,6 +1263,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1304,7 +1322,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nimbus-api"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1330,11 +1348,12 @@ dependencies = [
 
 [[package]]
 name = "nimbus-bin"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "mimalloc",
  "nimbus-api",
  "nimbus-core",
  "nimbus-web",
@@ -1346,19 +1365,20 @@ dependencies = [
 
 [[package]]
 name = "nimbus-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
- "bytes",
  "chrono",
  "dashmap",
  "dhcproto",
+ "foldhash",
  "futures-util",
  "hickory-proto",
  "hostname",
  "libc",
  "nix",
  "parking_lot",
+ "rand",
  "rcgen",
  "regex",
  "reqwest",
@@ -1380,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "nimbus-web"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "rust-embed",

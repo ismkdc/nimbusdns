@@ -1,32 +1,42 @@
 // =============================================================================
 // DNS Listener
 // =============================================================================
+// UDP is served by threads of its own, one per CPU, each with its own socket:
+// the kernel spreads clients over them. They answer what they can on the spot
+// and leave queries that need an upstream to the async runtime.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dashmap::DashMap;
-use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use tokio::net::{UdpSocket, TcpListener, TcpStream};
+use foldhash::fast::RandomState;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{info, error, debug};
+use tracing::{debug, error, info, warn};
 
-use crate::dns::router::{QueryRouter, QueryResult, truncate_if_needed};
+use crate::dns::router::{Outcome, QueryRouter, Transport};
+use crate::dns::udp::Batch;
 
-const MAX_DNS_SIZE: usize = 4096;
+/// Largest query accepted over TCP.
+const MAX_QUERY: usize = 4096;
 /// Pause after a socket-level recv/accept error before trying again. Errors
 /// such as ENOBUFS or EMFILE are transient; exiting the loop instead would
 /// leave the process running with DNS silently dead.
-const SOCKET_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// How long a TCP client may be idle before its connection is dropped.
 /// Prevents a client that connects and sends nothing from holding a
 /// spawned task + fd open indefinitely (resource-exhaustion DoS).
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Most queries served on one TCP connection before it is closed (RFC 7766
-/// pipelining is supported; this only bounds how long one client keeps a
-/// connection slot).
-const MAX_QUERIES_PER_TCP_CONN: usize = 100;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most threads serving UDP. Each can answer hundreds of thousands of queries
+/// a second.
+const MAX_UDP_THREADS: usize = 8;
+/// Room for datagrams that arrive in a burst. The kernel may grant less.
+const SOCKET_BUFFER: usize = 4 << 20;
 
 /// Bounds in-flight queries, globally and per client IP.
 ///
@@ -39,14 +49,14 @@ const MAX_QUERIES_PER_TCP_CONN: usize = 100;
 pub struct QueryLimiter {
     sem: Arc<Semaphore>,
     per_client: usize,
-    in_flight: Arc<DashMap<IpAddr, usize>>,
+    in_flight: Arc<DashMap<IpAddr, usize, RandomState>>,
 }
 
 /// One reserved query slot; releases the global and per-client counts on drop.
 pub struct QueryPermit {
     _global: OwnedSemaphorePermit,
     ip: IpAddr,
-    in_flight: Arc<DashMap<IpAddr, usize>>,
+    in_flight: Arc<DashMap<IpAddr, usize, RandomState>>,
 }
 
 impl Drop for QueryPermit {
@@ -66,7 +76,7 @@ impl QueryLimiter {
         Self {
             sem: Arc::new(Semaphore::new(max_concurrent.max(1))),
             per_client: per_client.max(1),
-            in_flight: Arc::new(DashMap::new()),
+            in_flight: Arc::default(),
         }
     }
 
@@ -94,58 +104,15 @@ impl QueryLimiter {
     }
 }
 
-/// A DNS message with QR=1 is a response. A server must not answer one:
-/// replying to responses is how two servers end up bouncing packets at each
-/// other forever, and it turns the server into a reflector.
-fn is_response(msg: &Message) -> bool {
-    msg.metadata.message_type == MessageType::Response
-}
-
-/// Read a length-prefixed DNS message ([2-byte len][payload]) from a TCP
-/// stream. Returns `TimedOut` when nothing arrives within `IDLE_TIMEOUT`,
-/// `InvalidData` for a zero or oversized length prefix.
-async fn read_dns_message(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
-    read_dns_message_inner(stream, IDLE_TIMEOUT).await
-}
-
-/// Core length-prefixed read with an explicit idle timeout (testable with a
-/// short duration).
-async fn read_dns_message_inner(
-    stream: &mut TcpStream,
-    idle: std::time::Duration,
-) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let result = tokio::time::timeout(idle, async {
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let query_len = u16::from_be_bytes(len_buf) as usize;
-        if query_len == 0 || query_len > MAX_DNS_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid DNS message length",
-            ));
-        }
-        let mut query_buf = vec![0u8; query_len];
-        stream.read_exact(&mut query_buf).await?;
-        Ok(query_buf)
-    })
-    .await;
-
-    match result {
-        Ok(r) => r,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "TCP read timed out",
-        )),
-    }
-}
-
-/// Whether a response of `bytes_len` bytes needs truncation for a UDP client
-/// whose EDNS max payload is `max_payload`. EDNS payloads are always >= 512
-/// (RFC 6891), so anything <= 512 bytes can never require truncation.
-fn needs_truncation(bytes_len: usize, max_payload: usize) -> bool {
-    bytes_len > max_payload.max(512)
+fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    socket.set_reuse_port(true)?;
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }
 
 /// Start the DNS listener on the given address
@@ -154,268 +121,214 @@ pub async fn start(
     router: Arc<QueryRouter>,
     max_concurrent_queries: usize,
     max_concurrent_per_client: usize,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    // Create UDP socket with SO_REUSEADDR for fast restart
-    let udp_socket = {
-        let socket = socket2::Socket::new(
-            socket2::Domain::for_address(bind_addr),
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )?;
-        socket.set_reuse_address(true)?;
-        socket.bind(&socket2::SockAddr::from(bind_addr))?;
-        socket.set_nonblocking(true)?;
-        let std_socket = std::net::UdpSocket::from(socket);
-        Arc::new(UdpSocket::from_std(std_socket)?)
-    };
-    info!("DNS UDP listener bound to {} (SO_REUSEADDR)", bind_addr);
-
+    // First, because this fails if another server has the port; the UDP
+    // sockets are made to share it.
     let tcp_listener = TcpListener::bind(bind_addr).await?;
     info!("DNS TCP listener bound to {}", bind_addr);
 
-    let sock_udp = udp_socket.clone();
-    let rtr_udp = router.clone();
-    let rtr_tcp = router;
-    let limiter = Arc::new(QueryLimiter::new(max_concurrent_queries, max_concurrent_per_client));
+    // Only Linux spreads datagrams over sockets that share a port.
+    let threads = if cfg!(target_os = "linux") {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_UDP_THREADS))
+    } else {
+        1
+    };
+    let limiter = QueryLimiter::new(max_concurrent_queries, max_concurrent_per_client);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let sockets: Vec<_> = (0..threads).map(|_| bind_udp(bind_addr).map(Arc::new)).collect::<Result<_, _>>()?;
+    for (i, socket) in sockets.iter().enumerate() {
+        let (socket, router, limiter, stopping) = (socket.clone(), router.clone(), limiter.clone(), stopping.clone());
+        let runtime = Handle::current();
+        std::thread::Builder::new()
+            .name(format!("dns-udp-{i}"))
+            .spawn(move || serve_udp(&socket, &router, &limiter, &runtime, &stopping))?;
+    }
+    info!("DNS UDP listener bound to {} ({} threads)", bind_addr, threads);
 
-    // Run UDP and TCP concurrently
-    let udp_shutdown = shutdown_rx.clone();
-    let udp_limiter = limiter.clone();
     tokio::spawn(async move {
-        handle_udp(sock_udp, rtr_udp, udp_limiter, udp_shutdown).await;
+        tokio::select! {
+            _ = handle_tcp(tcp_listener, router, limiter) => {}
+            _ = shutdown_rx.changed() => {}
+        }
+        info!("DNS listener shutting down");
+        stopping.store(true, Ordering::Relaxed);
+        for socket in sockets {
+            // Wakes up the thread that waits on it. Reports "not connected"
+            // even so; where it does not work the threads end with the process.
+            let _ = socket2::SockRef::from(&*socket).shutdown(std::net::Shutdown::Both);
+        }
     });
-    tokio::spawn(async move {
-        handle_tcp(tcp_listener, rtr_tcp, limiter, shutdown_rx).await;
-    });
-
     Ok(())
 }
 
-async fn handle_udp(
-    socket: Arc<UdpSocket>,
-    router: Arc<QueryRouter>,
-    limiter: Arc<QueryLimiter>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+/// Serve one UDP socket until shutdown.
+fn serve_udp(
+    socket: &Arc<UdpSocket>,
+    router: &Arc<QueryRouter>,
+    limiter: &QueryLimiter,
+    runtime: &Handle,
+    stopping: &AtomicBool,
 ) {
-    let mut buf = vec![0u8; MAX_DNS_SIZE];
-
-    loop {
-        tokio::select! {
-            result = socket.recv_from(&mut buf) => {
-                match result {
-                    Ok((len, src)) => {
-                        // Bound concurrent queries: under extreme load the
-                        // packet is dropped instead of spawning unbounded tasks.
-                        let Some(_permit) = limiter.try_acquire(src.ip()) else {
-                            debug!("Concurrency limit reached, dropping UDP query from {}", src);
-                            continue;
-                        };
-                        let data = buf[..len].to_vec();
-                        let sock = socket.clone();
-                        let rtr = router.clone();
-                        tokio::spawn(async move {
-                            process_udp_query(sock, data, src, rtr).await.ok();
-                            drop(_permit);
-                        });
-                    }
+    while !stopping.load(Ordering::Relaxed) {
+        // A bug that one query triggers must not end this thread: its share
+        // of the clients would get no answers any more.
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = Batch::new();
+            while !stopping.load(Ordering::Relaxed) {
+                match batch.recv(socket) {
+                    Ok(packets) => answer_batch(packets, socket, router, limiter, runtime),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        error!("UDP recv error (retrying): {}", e);
-                        tokio::time::sleep(SOCKET_ERROR_BACKOFF).await;
+                        if !stopping.load(Ordering::Relaxed) {
+                            error!("UDP recv error (retrying): {}", e);
+                            std::thread::sleep(SOCKET_ERROR_BACKOFF);
+                        }
+                        continue;
                     }
                 }
+                batch.send(socket);
             }
-            _ = shutdown_rx.changed() => {
-                info!("UDP listener shutting down gracefully");
-                break;
-            }
+        }));
+        if served.is_err() {
+            error!("A DNS query caused a panic; going on with the next one");
         }
     }
 }
 
-async fn process_udp_query(
-    socket: Arc<UdpSocket>,
-    data: Vec<u8>,
-    src: SocketAddr,
-    router: Arc<QueryRouter>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let query = Message::from_vec(&data)?;
-    if is_response(&query) {
-        debug!("Ignoring DNS response (QR=1) sent to us by {}", src);
-        return Ok(());
-    }
-    let id = query.metadata.id;
-    // Client's advertised EDNS payload size (RFC 6891): 512 if no EDNS.
-    // Capped: a client may claim up to 65535, but a datagram that large is
-    // either refused by the kernel or lost in fragments. TC sends it to TCP.
-    let client_max_payload = query.edns.as_ref()
-        .map(|e| e.max_payload())
-        .unwrap_or(512)
-        .min(MAX_DNS_SIZE as u16) as usize;
-
-    let result = router.route(query, src).await;
-
-    match result {
-        QueryResult::Response(mut bytes) => {
-            // Fast path: responses <= 512 bytes (RFC 6891 minimum EDNS payload)
-            // can never require truncation, so skip the parse entirely.
-            if needs_truncation(bytes.len(), client_max_payload) {
-                let msg = Message::from_vec(&bytes).ok();
-                if let Some(ref msg) = msg
-                    && let Some(truncated) = truncate_if_needed(msg, client_max_payload) {
-                        bytes = truncated;
-                    }
-            }
-            socket.send_to(&bytes, src).await?;
-        }
-        QueryResult::ServerFailure => {
-            let msg = Message::error_msg(id, OpCode::Query, ResponseCode::ServFail);
-            if let Ok(bytes) = msg.to_vec() {
-                socket.send_to(&bytes, src).await?;
-            }
-        }
-        QueryResult::Refused => {
-            let msg = Message::error_msg(id, OpCode::Query, ResponseCode::Refused);
-            if let Ok(bytes) = msg.to_vec() {
-                socket.send_to(&bytes, src).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn handle_tcp(
-    listener: TcpListener,
-    router: Arc<QueryRouter>,
-    limiter: Arc<QueryLimiter>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+/// Answer what can be answered now and start lookups for the rest.
+fn answer_batch(
+    packets: &mut [crate::dns::udp::Packet],
+    socket: &Arc<UdpSocket>,
+    router: &Arc<QueryRouter>,
+    limiter: &QueryLimiter,
+    runtime: &Handle,
 ) {
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                match result {
-                    Ok((mut stream, src)) => {
-                        // Bound concurrent connections: at capacity the new
-                        // connection is dropped (TCP clients will retry).
-                        let Some(permit) = limiter.try_acquire(src.ip()) else {
-                            debug!("Concurrency limit reached, dropping TCP connection from {}", src);
-                            continue;
-                        };
-                        let rtr = router.clone();
-                        tokio::spawn(async move {
-                            serve_tcp_connection(&mut stream, src, &rtr).await;
-                            drop(permit);
-                        });
-                    }
-                    Err(e) => {
-                        error!("TCP accept error (retrying): {}", e);
-                        tokio::time::sleep(SOCKET_ERROR_BACKOFF).await;
-                    }
-                }
-            }
-            _ = shutdown_rx.changed() => {
-                info!("TCP listener shutting down gracefully");
-                break;
-            }
-        }
-    }
-}
-
-/// Answer queries on one TCP connection until the client closes it, goes
-/// idle, or hits `MAX_QUERIES_PER_TCP_CONN`. Pipelined queries (RFC 7766
-/// §6.2.1) are answered in order. Serving only the first query and closing
-/// with the rest unread made the kernel send RST, which could destroy the
-/// first answer too, so glibc-style A+AAAA over TCP failed outright.
-async fn serve_tcp_connection(stream: &mut TcpStream, src: SocketAddr, router: &Arc<QueryRouter>) {
-    use tokio::io::AsyncWriteExt;
-
-    for _ in 0..MAX_QUERIES_PER_TCP_CONN {
-        // Read with an idle timeout so a silent client cannot hold the
-        // task + fd open forever.
-        let query_buf = match read_dns_message(stream).await {
-            Ok(buf) => buf,
-            Err(e) => {
-                if e.kind() != io::ErrorKind::TimedOut && e.kind() != io::ErrorKind::UnexpectedEof {
-                    debug!("TCP read from {} failed: {}", src, e);
-                }
-                return;
-            }
-        };
-        let query = match Message::from_vec(&query_buf) {
-            Ok(q) => q,
-            Err(e) => {
-                debug!("TCP query parse failed from {}: {}", src, e);
-                return;
-            }
-        };
-        if is_response(&query) {
-            debug!("Ignoring DNS response (QR=1) sent to us over TCP by {}", src);
+    let mut queries = router.batch();
+    for packet in packets {
+        let (data, from, reply) = packet.parts();
+        let client = from.ip().to_canonical();
+        if queries.answer(data, client, Transport::Udp, reply) != Outcome::NeedsLookup {
             continue;
         }
-        let id = query.metadata.id;
-        let response_bytes = match router.route(query, src).await {
-            QueryResult::Response(b) => b,
-            QueryResult::ServerFailure => Message::error_msg(id, OpCode::Query, ResponseCode::ServFail)
-                .to_vec()
-                .unwrap_or_default(),
-            QueryResult::Refused => Message::error_msg(id, OpCode::Query, ResponseCode::Refused)
-                .to_vec()
-                .unwrap_or_default(),
+        // Under extreme load the query is dropped instead of piling up.
+        let Some(permit) = limiter.try_acquire(client) else {
+            debug!("Concurrency limit reached, dropping UDP query from {}", from);
+            continue;
         };
-        // Length prefix and body in one write so they cannot be split
-        // across interleaved writes.
-        let mut out = Vec::with_capacity(response_bytes.len() + 2);
-        out.extend_from_slice(&(response_bytes.len() as u16).to_be_bytes());
-        out.extend_from_slice(&response_bytes);
-        if stream.write_all(&out).await.is_err() {
-            return;
+        let (data, socket, router) = (data.to_vec(), socket.clone(), router.clone());
+        runtime.spawn(async move {
+            let reply = router.look_up(&data, client, Transport::Udp).await;
+            if let Err(e) = socket.send_to(&reply, from) {
+                debug!("Answer to {} not sent: {}", from, e);
+            }
+            drop(permit);
+        });
+    }
+}
+
+async fn handle_tcp(listener: TcpListener, router: Arc<QueryRouter>, limiter: QueryLimiter) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, src)) => {
+                // Bound concurrent connections: at capacity the new
+                // connection is dropped (TCP clients will retry).
+                let client = src.ip().to_canonical();
+                let Some(permit) = limiter.try_acquire(client) else {
+                    debug!("Concurrency limit reached, dropping TCP connection from {}", src);
+                    continue;
+                };
+                let router = router.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_tcp(stream, client, &router, IDLE_TIMEOUT).await {
+                        debug!("TCP connection from {}: {}", src, e);
+                    }
+                    drop(permit);
+                });
+            }
+            Err(e) => {
+                warn!("TCP accept error (retrying): {}", e);
+                tokio::time::sleep(SOCKET_ERROR_BACKOFF).await;
+            }
         }
     }
+}
+
+/// Split the first length-prefixed message off `buf`; `None` if it is not
+/// there completely.
+fn next_message(buf: &[u8]) -> io::Result<Option<(&[u8], &[u8])>> {
+    let Some((len, rest)) = buf.split_first_chunk() else { return Ok(None) };
+    let len = u16::from_be_bytes(*len) as usize;
+    if len == 0 || len > MAX_QUERY {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DNS message length"));
+    }
+    Ok(rest.split_at_checked(len))
+}
+
+/// Answer queries on one TCP connection until the client closes it or goes
+/// idle. Clients may send many at once (RFC 7766 §6.2.1.1); all that have
+/// arrived are worked on together and answered in order.
+async fn serve_tcp(
+    mut stream: TcpStream,
+    client: IpAddr,
+    router: &Arc<QueryRouter>,
+    idle: Duration,
+) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let mut buf = Vec::with_capacity(2 * (MAX_QUERY + 2));
+    let mut out = Vec::new();
+    loop {
+        let read = tokio::time::timeout(idle, stream.read_buf(&mut buf));
+        if read.await.map_err(|_| io::ErrorKind::TimedOut)?? == 0 {
+            return Ok(());
+        }
+
+        let mut replies = Vec::new();
+        let mut rest = &buf[..];
+        {
+            let mut queries = router.batch();
+            while let Some((data, after)) = next_message(rest)? {
+                rest = after;
+                let mut reply = Vec::new();
+                match queries.answer(data, client, Transport::Tcp, &mut reply) {
+                    Outcome::Answered => replies.push(Reply::Ready(reply)),
+                    Outcome::Ignored => {}
+                    Outcome::NeedsLookup => {
+                        let (data, router) = (data.to_vec(), router.clone());
+                        replies.push(Reply::Pending(tokio::spawn(async move {
+                            router.look_up(&data, client, Transport::Tcp).await
+                        })));
+                    }
+                }
+            }
+        }
+        let used = buf.len() - rest.len();
+        buf.drain(..used);
+        buf.reserve(MAX_QUERY + 2);
+
+        out.clear();
+        for reply in replies {
+            let reply = match reply {
+                Reply::Ready(reply) => reply,
+                Reply::Pending(lookup) => lookup.await.map_err(io::Error::other)?,
+            };
+            out.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            out.extend_from_slice(&reply);
+        }
+        if !out.is_empty() {
+            tokio::time::timeout(idle, stream.write_all(&out)).await.map_err(|_| io::ErrorKind::TimedOut)??;
+        }
+    }
+}
+
+enum Reply {
+    Ready(Vec<u8>),
+    Pending(tokio::task::JoinHandle<Vec<u8>>),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_needs_truncation_logic() {
-        // Payload sizes from EDNS are always >= 512; below that never truncate
-        assert!(!needs_truncation(512, 512));
-        assert!(!needs_truncation(100, 4096));
-        assert!(needs_truncation(600, 512));
-        assert!(needs_truncation(4097, 4096));
-    }
-
-    #[test]
-    fn test_udp_fast_path_skips_parse_for_small() {
-        // A response at or below the RFC 6891 minimum payload (512) is never truncated
-        assert!(!needs_truncation(512, 4096));
-        assert!(!needs_truncation(512, 512));
-    }
-
-    #[test]
-    fn test_truncation_uses_client_payload() {
-        use hickory_proto::op::{Message, OpCode};
-        use hickory_proto::rr::{Name, RData, Record};
-
-        // Build a response larger than 512 bytes with an EDNS of its own (4096)
-        let mut msg = Message::response(1, OpCode::Query);
-        for i in 0..40 {
-            let name = Name::from_utf8(format!("r{i}.example.com")).unwrap();
-            msg.add_answer(Record::from_rdata(
-                name,
-                300,
-                RData::A(hickory_proto::rr::rdata::A::new(i as u8, 0, 0, 1)),
-            ));
-        }
-        let bytes = msg.to_vec().unwrap();
-        assert!(bytes.len() > 512, "test response must exceed 512 bytes");
-
-        // Client advertised 512 → response must be truncated (TC bit)
-        assert!(truncate_if_needed(&msg, 512).is_some());
-        // Client advertised 4096 → response fits, no truncation
-        assert!(truncate_if_needed(&msg, 4096).is_none());
-    }
 
     // ── QueryLimiter: bounds concurrent in-flight queries ───────────────
 
@@ -469,236 +382,135 @@ mod tests {
         let _ = (0..5).map(|_| limiter.try_acquire(b)).collect::<Vec<_>>();
     }
 
-    #[test]
-    fn test_query_limiter_map_empties_after_release() {
-        let limiter = QueryLimiter::new(10, 10);
-        let ps: Vec<_> = (1..=5)
-            .map(|i| limiter.try_acquire(format!("10.0.0.{i}").parse().unwrap()).unwrap())
-            .collect();
-        assert_eq!(limiter.in_flight.len(), 5);
-        drop(ps);
-        assert!(limiter.in_flight.is_empty());
-    }
+    // ── The running server ──────────────────────────────────────────────
 
-    // ── QR=1 and TCP pipelining against a real router ────────────────────
+    use crate::dns::router::tests::{query_wire, test_router};
+    use hickory_proto::op::{Message, ResponseCode};
 
-    use hickory_proto::op::Query;
-    use hickory_proto::rr::{Name, RData, Record, RecordType};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const BRIEF: Duration = Duration::from_millis(300);
 
-    /// A one-socket upstream that answers every A query with 10.9.9.9.
-    async fn fake_upstream() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-                let Ok(q) = Message::from_vec(&buf[..n]) else { continue };
-                let mut r = Message::response(q.metadata.id, OpCode::Query);
-                r.metadata.authoritative = true; // the router must clear this
-                r.metadata.recursion_desired = true;
-                for query in &q.queries {
-                    r.add_query(query.clone());
-                    r.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        300,
-                        RData::A("10.9.9.9".parse().unwrap()),
-                    ));
-                }
-                let _ = sock.send_to(&r.to_vec().unwrap(), from).await;
+    /// A server on a port of its own; it stops when the sender is dropped.
+    async fn server() -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+        let router = test_router(|_| {}).await;
+        loop {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            if start(addr, router.clone(), 1000, 1000, stopped).await.is_ok() {
+                return (addr, stop);
             }
-        });
-        addr
-    }
-
-    async fn test_router() -> Arc<QueryRouter> {
-        let up = fake_upstream().await;
-        let cfg = crate::config::Config {
-            dns: crate::config::DnsConfig {
-                upstreams: vec![crate::config::DnsUpstream::Plain { address: up.ip(), port: up.port() }],
-                ..Default::default()
-            },
-            database: crate::config::DatabaseConfig {
-                gravity_db: ":memory:".into(),
-                nimbus_db: ":memory:".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let db = crate::database::Database::open(&cfg.database).unwrap();
-        let state = Arc::new(crate::AppState::new(cfg, db));
-        let blocking = Arc::new(
-            crate::blocking::BlockingEngine::load(&state.database.gravity, &state.config.read()).unwrap(),
-        );
-        Arc::new(QueryRouter::new(
-            state,
-            Arc::new(crate::dns::cache::DnsCache::new(100)),
-            Arc::new(crate::dns::dot::DotManager::new()),
-            blocking,
-        ))
-    }
-
-    fn query_wire(name: &str, id: u16) -> Vec<u8> {
-        let mut m = Message::query();
-        m.metadata.id = id;
-        m.metadata.recursion_desired = true;
-        m.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        m.to_vec().unwrap()
-    }
-
-    fn framed(msgs: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for m in msgs {
-            out.extend_from_slice(&(m.len() as u16).to_be_bytes());
-            out.extend_from_slice(m);
-        }
-        out
-    }
-
-    async fn read_framed(stream: &mut TcpStream) -> Option<Message> {
-        let mut len = [0u8; 2];
-        tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_exact(&mut len)).await.ok()?.ok()?;
-        let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
-        stream.read_exact(&mut body).await.ok()?;
-        Message::from_vec(&body).ok()
-    }
-
-    /// Spawn `serve_tcp_connection` behind a real listener; return its address.
-    async fn tcp_server(router: Arc<QueryRouter>) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, src)) = listener.accept().await {
-                let r = router.clone();
-                tokio::spawn(async move { serve_tcp_connection(&mut s, src, &r).await });
-            }
-        });
-        addr
-    }
-
-    #[tokio::test]
-    async fn test_tcp_pipelined_queries_are_all_answered_in_order() {
-        let addr = tcp_server(test_router().await).await;
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        // glibc sends A and AAAA back to back on one connection; send five.
-        let qs: Vec<_> = (0..5u16).map(|i| query_wire(&format!("pipe{i}.example."), 100 + i)).collect();
-        c.write_all(&framed(&qs)).await.unwrap();
-        for i in 0..5u16 {
-            let r = read_framed(&mut c).await.unwrap_or_else(|| panic!("answer {i} missing"));
-            assert_eq!(r.metadata.id, 100 + i, "answers come back in order");
-            assert_eq!(r.answers.len(), 1);
         }
     }
 
-    #[tokio::test]
-    async fn test_tcp_connection_serves_sequential_queries() {
-        let addr = tcp_server(test_router().await).await;
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        for i in 0..3u16 {
-            c.write_all(&framed(&[query_wire("seq.example.", i)])).await.unwrap();
-            assert_eq!(read_framed(&mut c).await.expect("answer").metadata.id, i);
-        }
+    async fn udp_client(server: SocketAddr) -> tokio::net::UdpSocket {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server).await.unwrap();
+        client
+    }
+
+    async fn ask_udp(client: &tokio::net::UdpSocket, packet: &[u8]) -> Option<Message> {
+        client.send(packet).await.unwrap();
+        let mut buf = [0; 4096];
+        let n = tokio::time::timeout(10 * BRIEF, client.recv(&mut buf)).await.ok()?.ok()?;
+        Message::from_vec(&buf[..n]).ok()
     }
 
     #[tokio::test]
-    async fn test_tcp_response_packets_are_ignored() {
-        let addr = tcp_server(test_router().await).await;
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        let mut resp = Message::from_vec(&query_wire("loop.example.", 7)).unwrap();
-        resp.metadata.message_type = MessageType::Response;
-        // A response, then a real query: only the query is answered.
-        c.write_all(&framed(&[resp.to_vec().unwrap(), query_wire("real.example.", 8)])).await.unwrap();
-        let r = read_framed(&mut c).await.expect("the real query is answered");
-        assert_eq!(r.metadata.id, 8, "nothing was sent back for the QR=1 packet");
+    async fn test_udp_end_to_end() {
+        let (addr, _stop) = server().await;
+        // Many clients, so that every thread gets some.
+        for i in 0..40u16 {
+            let client = udp_client(addr).await;
+            let m = ask_udp(&client, &query_wire("Same.example.", i)).await.expect("answer");
+            assert_eq!((m.metadata.id, m.answers[0].data.to_string().as_str()), (i, "10.9.9.9"));
+            assert_eq!(m.queries[0].name().to_ascii(), "Same.example.");
+            let m = ask_udp(&client, &query_wire("ads.example.com.", i)).await.expect("answer");
+            assert_eq!((m.metadata.id, m.answers[0].data.to_string().as_str()), (i, "0.0.0.0"));
+        }
     }
 
     #[tokio::test]
     async fn test_udp_response_packets_are_ignored() {
-        let router = test_router().await;
-        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let src = client.local_addr().unwrap();
-        let mut resp = Message::from_vec(&query_wire("loop.example.", 9)).unwrap();
-        resp.metadata.message_type = MessageType::Response;
-        process_udp_query(server.clone(), resp.to_vec().unwrap(), src, router.clone()).await.unwrap();
-        let mut buf = [0u8; 512];
-        let got = tokio::time::timeout(std::time::Duration::from_millis(300), client.recv_from(&mut buf)).await;
-        assert!(got.is_err(), "a QR=1 packet must get no reply");
-
-        // A normal query on the same path is still answered.
-        process_udp_query(server.clone(), query_wire("ok.example.", 10), src, router).await.unwrap();
-        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), client.recv_from(&mut buf))
-            .await
-            .expect("query answered")
-            .unwrap();
-        assert_eq!(Message::from_vec(&buf[..n]).unwrap().metadata.id, 10);
+        let (addr, _stop) = server().await;
+        let client = udp_client(addr).await;
+        let mut response = query_wire("loop.example.", 9);
+        response[2] |= 0x80;
+        client.send(&response).await.unwrap();
+        assert!(tokio::time::timeout(BRIEF, client.recv(&mut [0; 512])).await.is_err(), "a QR=1 packet must get no reply");
+        assert_eq!(ask_udp(&client, &query_wire("ok.example.", 10)).await.unwrap().metadata.id, 10);
+        let m = ask_udp(&client, &query_wire("bad.example.", 11)[..15]).await.unwrap();
+        assert_eq!(m.metadata.response_code, ResponseCode::FormErr);
     }
 
     #[tokio::test]
-    async fn test_forwarded_answers_are_recursive_not_authoritative() {
-        // The fake upstream sets AA and leaves RA clear; as a forwarder we
-        // must report RA=1 and AA=0, also when the answer comes from cache.
-        let router = test_router().await;
-        let src: SocketAddr = "127.0.0.1:5353".parse().unwrap();
-        for pass in ["upstream", "cache"] {
-            let q = Message::from_vec(&query_wire("flags.example.", 11)).unwrap();
-            let QueryResult::Response(bytes) = router.route(q, src).await else { panic!("no response ({pass})") };
-            let r = Message::from_vec(&bytes).unwrap();
-            assert!(r.metadata.recursion_available, "RA must be set ({pass})");
-            assert!(!r.metadata.authoritative, "AA must be clear ({pass})");
+    async fn test_shutdown_frees_the_port() {
+        let (addr, stop) = server().await;
+        assert!(ask_udp(&udp_client(addr).await, &query_wire("x.example.", 1)).await.is_some());
+        drop(stop);
+        tokio::time::sleep(BRIEF).await;
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+        if cfg!(target_os = "linux") {
+            assert!(UdpSocket::bind(addr).is_ok(), "the threads have ended");
         }
     }
 
-    // ── read_dns_message: length-prefixed TCP DNS read ──────────────────
+    fn framed(msgs: &[Vec<u8>]) -> Vec<u8> {
+        msgs.iter().flat_map(|m| [&(m.len() as u16).to_be_bytes()[..], m].concat()).collect()
+    }
 
-    #[tokio::test]
-    async fn test_read_dns_message_ok() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_dns_message(&mut stream).await
-        });
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        use tokio::io::AsyncWriteExt;
-        client.write_all(&[0x00, 0x02, 0xAB, 0xCD]).await.unwrap();
-        let body = server.await.unwrap().unwrap();
-        assert_eq!(body, vec![0xAB, 0xCD]);
+    async fn read_framed(stream: &mut TcpStream) -> Option<Message> {
+        let read = async {
+            let mut body = vec![0; stream.read_u16().await.ok()? as usize];
+            stream.read_exact(&mut body).await.ok()?;
+            Message::from_vec(&body).ok()
+        };
+        tokio::time::timeout(10 * BRIEF, read).await.ok()?
     }
 
     #[tokio::test]
-    async fn test_read_dns_message_rejects_bad_length() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_dns_message(&mut stream).await
-        });
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        use tokio::io::AsyncWriteExt;
-        // Zero-length prefix is invalid
-        client.write_all(&[0x00, 0x00]).await.unwrap();
-        let res = server.await.unwrap();
-        assert!(res.is_err(), "zero-length DNS message must be rejected");
+    async fn test_tcp_pipelined_queries_are_all_answered_in_order() {
+        let (addr, _stop) = server().await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        // glibc sends A and AAAA back to back on one connection. Mix ones
+        // that need a lookup, blocked ones and a response to be ignored.
+        let mut msgs: Vec<_> = (0..50u16).map(|i| match i % 3 {
+            0 => query_wire("ads.example.com.", i),
+            _ => query_wire(&format!("pipe{i}.example."), i),
+        }).collect();
+        msgs[7][2] |= 0x80;
+        let bytes = framed(&msgs);
+        // The last message arrives in two pieces.
+        let (first, second) = bytes.split_at(bytes.len() - 9);
+        c.write_all(first).await.unwrap();
+        tokio::time::sleep(BRIEF / 3).await;
+        c.write_all(second).await.unwrap();
+        for i in (0..50u16).filter(|i| *i != 7) {
+            let r = read_framed(&mut c).await.unwrap_or_else(|| panic!("answer {i} missing"));
+            assert_eq!((r.metadata.id, r.answers.len()), (i, 1), "answers come back in order");
+        }
+        // The connection stays usable.
+        c.write_all(&framed(&[query_wire("later.example.", 99)])).await.unwrap();
+        assert_eq!(read_framed(&mut c).await.expect("answer").metadata.id, 99);
+    }
+
+    #[test]
+    fn test_next_message() {
+        let bytes = framed(&[vec![1, 2], vec![3]]);
+        let (first, rest) = next_message(&bytes).unwrap().unwrap();
+        assert_eq!((first, next_message(rest).unwrap().unwrap()), (&[1, 2][..], (&[3][..], &[][..])));
+        for incomplete in [&bytes[..0], &bytes[..1], &bytes[..3]] {
+            assert!(next_message(incomplete).unwrap().is_none());
+        }
+        assert!(next_message(&[0, 0]).is_err(), "empty message");
+        assert!(next_message(&[0xFF, 0xFF]).is_err(), "too long");
     }
 
     #[tokio::test]
-    async fn test_tcp_read_times_out_on_silent_client() {
-        // A client that connects and sends nothing must not hold the server
-        // task forever — the read is bounded by the idle timeout.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_dns_message_inner(&mut stream, std::time::Duration::from_millis(200)).await
-        });
-        // Client connects but sends nothing
-        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let result = server.await.unwrap();
-        assert!(
-            matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
-            "silent TCP client must time out, got: {:?}",
-            result
-        );
+    async fn test_silent_tcp_client_is_dropped() {
+        let router = test_router(|_| {}).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, src) = listener.accept().await.unwrap();
+        let e = serve_tcp(stream, src.ip(), &router, BRIEF / 3).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     }
 }

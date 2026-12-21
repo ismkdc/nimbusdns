@@ -2,8 +2,7 @@
 // Resolver - cache, shared upstream lookups and stale answers
 // =============================================================================
 //   - Identical questions asked at the same time share one upstream lookup
-//   - A lookup runs in its own task, so it still fills the cache when the
-//     client that started it has been answered or is gone
+//   - Answers about to expire are refreshed in the background when used
 //   - When upstreams fail or are slow, an expired answer is served instead
 //     of an error (RFC 8767)
 
@@ -12,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::RecordType;
+use foldhash::fast::RandomState;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tracing::debug;
 
 use crate::config::DnsUpstream;
-use crate::dns::cache::{CacheKey, CachedResponse, DnsCache};
+use crate::dns::cache::{CacheKey, DnsCache};
 use crate::dns::forwarder::DnsForwarder;
-use crate::dns::wire::{self, Ttl};
+use crate::dns::wire::{self, Answer, Query, Ttl};
 
 /// Overall budget for answering one query from upstream (all upstreams).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +32,8 @@ const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const STALE_ANSWER_DELAY: Duration = Duration::from_millis(1800);
 /// TTL of the records in a stale answer (RFC 8767 §4).
 const STALE_TTL: u32 = 30;
+/// The same while a newer answer is on its way: soon asked for again.
+const REFRESHING_TTL: u32 = 5;
 
 /// Time limits of one lookup (shorter in tests).
 #[derive(Debug, Clone, Copy)]
@@ -55,26 +56,49 @@ impl Default for Timing {
 /// Where an answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    #[cfg(test)]
     Cache,
     Upstream,
     Stale,
 }
 
-/// An encoded response shared by every client waiting for it.
-#[derive(Debug, Clone)]
-pub struct Shared {
-    data: Arc<[u8]>,
-    ttl_offsets: Arc<[u16]>,
-}
-
 /// Result of a finished lookup; `None` when no upstream answered.
-type Outcome = Option<Shared>;
+type Outcome = Option<Arc<Answer>>;
 
 pub struct Resolver {
     cache: Arc<DnsCache>,
     forwarder: DnsForwarder,
     timing: Timing,
-    in_flight: DashMap<CacheKey, watch::Receiver<Option<Outcome>>>,
+    in_flight: DashMap<CacheKey, watch::Receiver<Option<Outcome>>, RandomState>,
+    /// Lookups may be started from threads outside the runtime.
+    runtime: Handle,
+}
+
+/// A lookup others can wait for.
+struct Lookup {
+    guard: InFlight,
+    result: watch::Sender<Option<Outcome>>,
+}
+
+enum Joined {
+    Running(watch::Receiver<Option<Outcome>>),
+    New(Lookup),
+}
+
+impl Lookup {
+    async fn run(self, upstreams: Vec<DnsUpstream>) -> Outcome {
+        let outcome = self.guard.resolver.ask_upstreams(&self.guard.key, upstreams).await;
+        // The answer is in the cache before the entry goes away, so a query
+        // arriving in between finds one or the other.
+        drop(self.guard);
+        let _ = self.result.send(Some(outcome.clone()));
+        outcome
+    }
+}
+
+/// An error, as when the lookup died without a result, counts as no answer.
+async fn wait_for(mut result: watch::Receiver<Option<Outcome>>) -> Outcome {
+    result.wait_for(|v| v.is_some()).await.ok().and_then(|v| v.clone().flatten())
 }
 
 /// Removes the in-flight entry when the lookup ends, even by panic:
@@ -91,102 +115,98 @@ impl Drop for InFlight {
 }
 
 impl Resolver {
+    /// Must be called within a tokio runtime.
     pub fn new(cache: Arc<DnsCache>, forwarder: DnsForwarder, timing: Timing) -> Self {
-        Self { cache, forwarder, timing, in_flight: DashMap::new() }
+        Self { cache, forwarder, timing, in_flight: DashMap::default(), runtime: Handle::current() }
     }
 
-    /// Answer `query` from the cache or from `upstreams`. Returns `None` when
-    /// nothing can be answered (the caller sends SERVFAIL).
+    /// Append the answer to `query` to `out` if the cache has one: a fresh
+    /// one, or one that expired no longer than `serve_stale` ago or could not
+    /// be refreshed just now. Returns `None` if there was none, else whether
+    /// the caller should `refresh` it.
+    pub fn answer_from_cache(
+        &self,
+        key: &[u8],
+        query: &Query,
+        now: Instant,
+        serve_stale: Duration,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
+        self.cache.with(key, now, |entry| {
+            let ttl = match entry.expired_for(now) {
+                None => Ttl::Aged(entry.age(now).as_secs() as u32),
+                Some(late) if late <= serve_stale => Ttl::Fixed(REFRESHING_TTL),
+                // Upstreams just failed for this name: don't make every
+                // client wait for them to fail again.
+                Some(_) if entry.refresh_failed_recently(now) => Ttl::Fixed(STALE_TTL),
+                Some(_) => return None,
+            };
+            entry.answer.write_for(query, ttl, limit, out);
+            Some(entry.claim_refresh(now))
+        })?
+    }
+
+    /// Fetch a newer answer in the background.
+    pub fn refresh(self: &Arc<Self>, key: &[u8], upstreams: impl FnOnce() -> Vec<DnsUpstream>) {
+        if let Joined::New(lookup) = self.join_lookup(key.into()) {
+            self.runtime.spawn(lookup.run(upstreams()));
+        }
+    }
+
+    /// Ask `upstreams`, waiting for the answer. Returns `None` when nothing
+    /// can be answered (the caller sends SERVFAIL). Run this in a task of its
+    /// own: other clients may be waiting for the same lookup.
     pub async fn resolve(
         self: &Arc<Self>,
-        key: CacheKey,
-        query: &Message,
+        key: &[u8],
         upstreams: impl FnOnce() -> Vec<DnsUpstream>,
-    ) -> Option<(Vec<u8>, Source)> {
-        if let Some(hit) = self.cache.get(&key) {
-            return Some((render(&hit, query, Ttl::Aged(hit.age_secs())), Source::Cache));
-        }
-
-        let stale = self.cache.get_stale(&key);
-        if let Some(stale) = &stale
-            && stale.refresh_failed_recently()
-        {
-            // Upstreams just failed for this name: don't make every client
-            // wait for them to fail again.
-            return Some((render(stale, query, Ttl::Fixed(STALE_TTL)), Source::Stale));
-        }
-
-        let mut rx = self.lookup(key, query, upstreams);
-        let finished = async move {
-            // An error means the lookup task died without a result.
-            rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| v.clone().flatten())
-        };
-
+    ) -> Option<(Arc<Answer>, Ttl, Source)> {
+        let stale = self.cache.with(key, Instant::now(), |entry| entry.answer.clone());
+        let lookup = self.join_lookup(key.into());
         let Some(stale) = stale else {
-            return finished.await.map(|s| (s.for_client(query), Source::Upstream));
+            let answer = match lookup {
+                Joined::Running(result) => wait_for(result).await,
+                Joined::New(lookup) => lookup.run(upstreams()).await,
+            };
+            return answer.map(|a| (a, Ttl::Aged(0), Source::Upstream));
         };
-        match tokio::time::timeout(self.timing.stale_delay, finished).await {
-            Ok(Some(fresh)) if !fresh.is_failure() => Some((fresh.for_client(query), Source::Upstream)),
-            _ => Some((render(&stale, query, Ttl::Fixed(STALE_TTL)), Source::Stale)),
+        let result = match lookup {
+            Joined::Running(result) => result,
+            Joined::New(lookup) => {
+                let result = lookup.result.subscribe();
+                self.runtime.spawn(lookup.run(upstreams()));
+                result
+            }
+        };
+        match tokio::time::timeout(self.timing.stale_delay, wait_for(result)).await {
+            Ok(Some(fresh)) if !fresh.is_failure() => Some((fresh, Ttl::Aged(0), Source::Upstream)),
+            _ => Some((stale, Ttl::Fixed(STALE_TTL), Source::Stale)),
         }
     }
 
-    /// Join the running lookup for `key`, or start one.
-    fn lookup(
-        self: &Arc<Self>,
-        key: CacheKey,
-        query: &Message,
-        upstreams: impl FnOnce() -> Vec<DnsUpstream>,
-    ) -> watch::Receiver<Option<Outcome>> {
-        let slot = match self.in_flight.entry(key.clone()) {
-            Entry::Occupied(running) => return running.get().clone(),
-            Entry::Vacant(slot) => slot,
-        };
-        let (tx, rx) = watch::channel(None);
-        slot.insert(rx.clone());
-
-        let guard = InFlight { resolver: self.clone(), key };
-        let mut query = query.clone();
-        // The lookup is shared, so nothing in it may depend on who asked
-        // first: a fresh random ID (which is also harder to spoof than one a
-        // client chose) and always a recursive query.
-        query.metadata.id = Message::query().metadata.id;
-        query.metadata.recursion_desired = true;
-        let upstreams = upstreams();
-        tokio::spawn(async move {
-            let outcome = guard.resolver.ask_upstreams(&guard.key, &query, upstreams).await;
-            // The answer is in the cache before the entry goes away, so a
-            // query arriving in between finds one or the other.
-            drop(guard);
-            let _ = tx.send(Some(outcome));
-        });
-        rx
+    /// The running lookup for `key`, or a new one, which the caller must run.
+    fn join_lookup(self: &Arc<Self>, key: CacheKey) -> Joined {
+        match self.in_flight.entry(key.clone()) {
+            Entry::Occupied(running) => Joined::Running(running.get().clone()),
+            Entry::Vacant(slot) => {
+                let (result, receiver) = watch::channel(None);
+                slot.insert(receiver);
+                Joined::New(Lookup { guard: InFlight { resolver: self.clone(), key }, result })
+            }
+        }
     }
 
     /// Ask upstream and store the answer.
-    async fn ask_upstreams(&self, key: &CacheKey, query: &Message, upstreams: Vec<DnsUpstream>) -> Outcome {
-        let response = self
-            .forward_attempt(query, upstreams, self.timing.per_attempt, self.timing.overall)
-            .await;
-        let shared = response.and_then(|mut response| {
-            // We answer as a recursive forwarder: recursion is available here
-            // (whatever the upstream says) and the answer is not authoritative.
-            response.metadata.recursion_available = true;
-            response.metadata.authoritative = false;
-            let data: Arc<[u8]> = response.to_vec().ok()?.into();
-            let ttl_offsets: Arc<[u16]> = wire::ttl_offsets(&data)?.into();
-            // Min answer TTL, SOA TTL on negative responses (RFC 2308), or 0
-            // (don't cache) on SERVFAIL.
-            let ttl = cache_ttl_secs(&response);
-            if ttl > 0 {
-                self.cache.insert(key.clone(), CachedResponse::new(data.clone(), ttl_offsets.clone(), ttl));
-            }
-            Some(Shared { data, ttl_offsets })
-        });
-        if shared.as_ref().is_none_or(Shared::is_failure) {
-            self.cache.mark_refresh_failed(key);
+    async fn ask_upstreams(&self, key: &CacheKey, upstreams: Vec<DnsUpstream>) -> Outcome {
+        // The ID is random: that is what makes answers hard to spoof.
+        let query = wire::upstream_query(key, rand::random());
+        let answer = self.forward_attempt(&query, upstreams, self.timing.per_attempt, self.timing.overall).await;
+        match &answer {
+            Some(answer) if !answer.is_failure() => self.cache.insert(key.clone(), answer.clone()),
+            _ => self.cache.mark_refresh_failed(key),
         }
-        shared
+        answer
     }
 
     /// Try every configured upstream for `query`, returning the first usable
@@ -202,11 +222,11 @@ impl Resolver {
     /// gets whatever budget remains.
     async fn forward_attempt(
         &self,
-        query: &Message,
+        query: &[u8],
         upstreams: Vec<DnsUpstream>,
         per_attempt: Duration,
         overall: Duration,
-    ) -> Option<Message> {
+    ) -> Outcome {
         let start = Instant::now();
         let deadline = start + overall;
         let last = upstreams.len().saturating_sub(1);
@@ -221,15 +241,17 @@ impl Resolver {
             // sockets and streams are closed on drop, and a DoT query left in
             // the pipeline is swept by its stale-pending timer.
             let answer = tokio::time::timeout(budget, self.forwarder.forward(query, upstream, budget)).await;
-            match answer {
-                Ok(Ok(response)) if is_failure_code(response.metadata.response_code) => {
-                    debug!("Upstream {} answered {} in {:?}",
-                        upstream_label(upstream), response.metadata.response_code, start.elapsed());
-                    failure = Some(response);
+            match answer.map(|r| r.map(Answer::new)) {
+                Ok(Ok(Some(answer))) if answer.is_failure() => {
+                    debug!("Upstream {} answered with a failure in {:?}", upstream_label(upstream), start.elapsed());
+                    failure = Some(Arc::new(answer));
                 }
-                Ok(Ok(response)) => {
+                Ok(Ok(Some(answer))) => {
                     debug!("Upstream {} answered in {:?}", upstream_label(upstream), start.elapsed());
-                    return Some(response);
+                    return Some(Arc::new(answer));
+                }
+                Ok(Ok(None)) => {
+                    debug!("Upstream {} sent a malformed answer", upstream_label(upstream));
                 }
                 Ok(Err(e)) => {
                     debug!("Upstream {} failed: {} ({:?})", upstream_label(upstream), e, start.elapsed());
@@ -241,54 +263,6 @@ impl Resolver {
         }
         failure
     }
-}
-
-impl Shared {
-    /// Whether this is an upstream's SERVFAIL/REFUSED rather than an answer.
-    fn is_failure(&self) -> bool {
-        self.data.get(3).is_some_and(|flags| is_failure_code(ResponseCode::from_low(flags & 0x0F)))
-    }
-
-    fn for_client(&self, query: &Message) -> Vec<u8> {
-        patch(&self.data, &self.ttl_offsets, query, Ttl::Aged(0))
-    }
-}
-
-fn render(cached: &CachedResponse, query: &Message, ttl: Ttl) -> Vec<u8> {
-    patch(&cached.data, &cached.ttl_offsets, query, ttl)
-}
-
-fn patch(data: &[u8], offsets: &[u16], query: &Message, ttl: Ttl) -> Vec<u8> {
-    match query.queries.first() {
-        Some(q) => wire::for_client(
-            data, offsets, query.metadata.id, query.metadata.recursion_desired, q.name(), ttl,
-        ),
-        None => data.to_vec(),
-    }
-}
-
-fn is_failure_code(code: ResponseCode) -> bool {
-    matches!(code, ResponseCode::ServFail | ResponseCode::Refused)
-}
-
-/// Compute the cache TTL (seconds) for an upstream response.
-/// - Positive answers: min TTL across answers.
-/// - Negative responses (NXDOMAIN/NODATA): SOA TTL from authority (RFC 2308).
-/// - SERVFAIL/REFUSED: 0 (must not be cached — a transient upstream failure
-///   should not be served to clients for 60s).
-fn cache_ttl_secs(response: &Message) -> u32 {
-    if is_failure_code(response.metadata.response_code) {
-        return 0;
-    }
-    if !response.answers.is_empty() {
-        return response.answers.iter().map(|r| r.ttl).min().unwrap_or(0);
-    }
-    // Negative response: use SOA TTL (or 0 if absent → don't cache)
-    response.authorities.iter()
-        .filter(|r| r.record_type() == RecordType::SOA)
-        .map(|r| r.ttl)
-        .min()
-        .unwrap_or(0)
 }
 
 fn upstream_label(upstream: &DnsUpstream) -> String {
@@ -307,75 +281,11 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-    use hickory_proto::op::OpCode;
-    use hickory_proto::rr::{Name, RData, Record};
+    use hickory_proto::op::{Message, OpCode, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
     use tokio::net::UdpSocket;
 
     use crate::dns::dot::DotManager;
-
-    fn soa_record(ttl: u32) -> hickory_proto::rr::Record {
-        use hickory_proto::rr::rdata::SOA;
-        use hickory_proto::rr::{Name as RrName, RData};
-        hickory_proto::rr::Record::from_rdata(
-            RrName::from_utf8("example.com").unwrap(),
-            ttl,
-            RData::SOA(SOA::new(
-                RrName::from_utf8("ns1.example.com").unwrap(),
-                RrName::from_utf8("hostmaster.example.com").unwrap(),
-                1, 3600, 600, 86400, ttl,
-            )),
-        )
-    }
-
-    // ── Test: negative responses use SOA TTL (RFC 2308) ─────────────────
-    #[test]
-    fn test_cache_ttl_uses_soa_on_negative() {
-        // NXDOMAIN with SOA (TTL=300) in authority
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::NXDomain;
-        msg.add_authority(soa_record(300));
-        assert_eq!(cache_ttl_secs(&msg), 300, "NXDOMAIN should use SOA TTL");
-
-        // NODATA (NoError, no answers) with SOA (TTL=120)
-        let mut nodata = Message::response(1, OpCode::Query);
-        nodata.metadata.response_code = ResponseCode::NoError;
-        nodata.add_authority(soa_record(120));
-        assert_eq!(cache_ttl_secs(&nodata), 120, "NODATA should use SOA TTL");
-    }
-
-    // ── Test: SERVFAIL must not be cached ────────────────────────────────
-    #[test]
-    fn test_cache_ttl_servfail_not_cached() {
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::ServFail;
-        assert_eq!(cache_ttl_secs(&msg), 0, "SERVFAIL must not be cached");
-    }
-
-    // ── Test: positive answers use min answer TTL ────────────────────────
-    #[test]
-    fn test_cache_ttl_positive_uses_min_answer() {
-        use hickory_proto::rr::RData;
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.add_answer(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("example.com").unwrap(),
-            300,
-            RData::A(hickory_proto::rr::rdata::A::new(1, 2, 3, 4)),
-        ));
-        msg.add_answer(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("example.com").unwrap(),
-            120,
-            RData::A(hickory_proto::rr::rdata::A::new(5, 6, 7, 8)),
-        ));
-        assert_eq!(cache_ttl_secs(&msg), 120, "min answer TTL wins");
-    }
-
-    // ── Test: empty response without SOA → no cache ─────────────────────
-    #[test]
-    fn test_cache_ttl_negative_without_soa_not_cached() {
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::NXDomain;
-        assert_eq!(cache_ttl_secs(&msg), 0, "negative response without SOA must not be cached");
-    }
 
     #[derive(Clone, Copy, PartialEq)]
     enum Mode { Answer, ServFail, Silent }
@@ -450,14 +360,29 @@ mod tests {
         m
     }
 
-    fn key(name: &str) -> CacheKey {
-        CacheKey { domain: name.to_lowercase(), qtype: 1, qclass: 1, dnssec_ok: false, checking_disabled: false }
+    async fn ask_with(
+        r: &Arc<Resolver>, id: u16, name: &str, ups: &[DnsUpstream], serve_stale: Duration,
+    ) -> Option<(Message, Source)> {
+        let msg = query(id, name).to_vec().unwrap();
+        let q = Query::parse(&msg).unwrap();
+        let mut out = Vec::new();
+        let ups = || ups.to_vec();
+        let cached = r.answer_from_cache(&q.key(), &q, Instant::now(), serve_stale, 4096, &mut out);
+        let source = if let Some(refresh) = cached {
+            if refresh {
+                r.refresh(&q.key(), ups);
+            }
+            Source::Cache
+        } else {
+            let (answer, ttl, source) = r.resolve(&q.key(), ups).await?;
+            answer.write_for(&q, ttl, 4096, &mut out);
+            source
+        };
+        Some((Message::from_vec(&out).unwrap(), source))
     }
 
     async fn ask(r: &Arc<Resolver>, id: u16, name: &str, ups: &[DnsUpstream]) -> Option<(Message, Source)> {
-        let ups = ups.to_vec();
-        r.resolve(key(name), &query(id, name), || ups).await
-            .map(|(b, s)| (Message::from_vec(&b).unwrap(), s))
+        ask_with(r, id, name, ups, Duration::ZERO).await
     }
 
     #[tokio::test]
@@ -482,13 +407,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_lookup_finishes_when_the_client_is_gone() {
+    async fn test_aborted_lookup_does_not_block_the_name() {
         let up = Fake::start(Mode::Answer, MS * 100).await;
         let r = resolver(1000, 2000, 500);
         let ups = [up.upstream()];
         assert!(tokio::time::timeout(MS * 20, ask(&r, 1, "gone.test.", &ups)).await.is_err());
-        tokio::time::sleep(MS * 300).await;
-        assert_eq!(ask(&r, 2, "gone.test.", &ups).await.unwrap().1, Source::Cache);
+        assert!(r.in_flight.is_empty());
+        assert_eq!(ask(&r, 2, "gone.test.", &ups).await.unwrap().1, Source::Upstream);
     }
 
     /// Cache an answer, then let it expire.
@@ -510,8 +435,8 @@ mod tests {
 
         // Upstreams just failed: the next client is answered without them.
         let asked = up.asked();
-        assert_eq!(ask(&r, 6, "stale.test.", &[up.upstream()]).await.unwrap().1, Source::Stale);
-        assert_eq!(up.asked(), asked);
+        let (m, _) = ask(&r, 6, "stale.test.", &[up.upstream()]).await.unwrap();
+        assert_eq!((m.answers[0].ttl, up.asked()), (STALE_TTL, asked));
 
         // A name never seen before has nothing to fall back on.
         let (m, _) = ask(&r, 7, "new.test.", &[up.upstream()]).await.unwrap();
@@ -569,5 +494,42 @@ mod tests {
         let start = Instant::now();
         assert!(ask(&r, 1, "deadline.test.", &[dead.upstream(), dead.upstream()]).await.is_none());
         assert!(start.elapsed() < MS * 900, "took {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn test_expired_answer_is_served_while_it_is_refreshed() {
+        let up = Fake::start(Mode::Answer, Duration::ZERO).await;
+        let r = resolver(1000, 2000, 500);
+        cached_then_expired(&r, &up).await;
+        up.set(Mode::Answer, MS * 100);
+        up.ttl.store(300, Ordering::SeqCst);
+
+        let hour = Duration::from_secs(3600);
+        let start = Instant::now();
+        for i in 0..20 {
+            let (m, source) = ask_with(&r, i, "stale.test.", &[up.upstream()], hour).await.unwrap();
+            assert_eq!((source, m.answers[0].ttl), (Source::Cache, REFRESHING_TTL));
+        }
+        assert!(start.elapsed() < MS * 90, "nobody waited for the upstream");
+        tokio::time::sleep(MS * 250).await;
+        assert_eq!(up.asked(), 2, "one refresh for all of them");
+        let (m, _) = ask_with(&r, 1, "stale.test.", &[up.upstream()], hour).await.unwrap();
+        assert!(m.answers[0].ttl > 200);
+    }
+
+    #[tokio::test]
+    async fn test_popular_answer_is_refreshed_before_it_expires() {
+        let up = Fake::start(Mode::Answer, Duration::ZERO).await;
+        let r = resolver(1000, 2000, 500);
+        up.ttl.store(2, Ordering::SeqCst);
+        let ups = [up.upstream()];
+        ask(&r, 1, "popular.test.", &ups).await.unwrap();
+        tokio::time::sleep(MS * 1850).await;
+        assert_eq!(up.asked(), 1);
+        assert_eq!(ask(&r, 2, "popular.test.", &ups).await.unwrap().1, Source::Cache);
+        // Past the first answer's life, the second one is there already.
+        tokio::time::sleep(MS * 300).await;
+        assert_eq!(ask(&r, 3, "popular.test.", &ups).await.unwrap().1, Source::Cache);
+        assert_eq!(up.asked(), 2);
     }
 }
