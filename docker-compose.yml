@@ -1,6 +1,6 @@
 services:
   nimbusdns:
-    image: ismkdc/nimbusdns:0.6.4
+    image: ismkdc/nimbusdns:0.7.0
     container_name: nimbusdns
     restart: unless-stopped
     network_mode: "host"

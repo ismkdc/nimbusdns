@@ -8,24 +8,18 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{
     Message, OpCode, ResponseCode,
 };
-use hickory_proto::rr::{RecordType, DNSClass, RData};
+use hickory_proto::rr::{RecordType, RData};
 use tracing::{warn, debug};
 
 use crate::AppState;
-use crate::config::{BlockingMode, DnsUpstream};
+use crate::config::BlockingMode;
 use crate::blocking::BlockingEngine;
 use crate::database::StoredQuery;
 
-use crate::dns::cache::{CacheKey, CachedResponse, DnsCache};
+use crate::dns::cache::{CacheKey, DnsCache};
 use crate::dns::dot::DotManager;
 use crate::dns::forwarder::DnsForwarder;
-
-/// Overall budget for answering one query from upstream (all upstreams).
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Most any one upstream may take before the next is tried. Must be well
-/// below DEFAULT_TIMEOUT: when it was equal, an upstream that timed out used
-/// the whole budget and failover to the next upstream never happened.
-const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+use crate::dns::resolver::{Resolver, Source, Timing};
 
 /// Query result
 #[derive(Debug)]
@@ -38,8 +32,7 @@ pub enum QueryResult {
 /// Routes and processes DNS queries
 pub struct QueryRouter {
     state: Arc<AppState>,
-    cache: Arc<DnsCache>,
-    forwarder: DnsForwarder,
+    resolver: Arc<Resolver>,
     rate_limiter: RateLimiter,
     blocking: Arc<BlockingEngine>,
 }
@@ -51,20 +44,14 @@ impl QueryRouter {
         dot_manager: Arc<DotManager>,
         blocking: Arc<BlockingEngine>,
     ) -> Self {
-        let upstreams = state.config.read().dns.upstreams.clone();
         let rate_limit = state.config.read().dns.rate_limit;
-        let forwarder = DnsForwarder::new(dot_manager, upstreams);
+        let forwarder = DnsForwarder::new(dot_manager);
         Self {
             state,
-            cache,
-            forwarder,
+            resolver: Arc::new(Resolver::new(cache, forwarder, Timing::default())),
             rate_limiter: RateLimiter::new(rate_limit),
             blocking,
         }
-    }
-
-    pub async fn init(&mut self) -> anyhow::Result<()> {
-        self.forwarder.init().await
     }
 
     pub async fn route(&self, query: Message, client_addr: std::net::SocketAddr) -> QueryResult {
@@ -84,14 +71,9 @@ impl QueryRouter {
         // Snapshot the live config values once per query — one read lock
         // instead of a separate read per lookup below. Values are still read
         // fresh on every query, so runtime changes (API / SIGHUP) take effect.
-        let (blocking_mode, blocking_ip, query_log, upstreams) = {
+        let (blocking_mode, blocking_ip, query_log) = {
             let cfg = self.state.config.read();
-            (
-                cfg.dns.blocking_mode,
-                cfg.dns.blocking_ip,
-                cfg.dns.query_log,
-                cfg.dns.upstreams.clone(),
-            )
+            (cfg.dns.blocking_mode, cfg.dns.blocking_ip, cfg.dns.query_log)
         };
 
         // 1. Rate limiting
@@ -120,133 +102,28 @@ impl QueryRouter {
             return response;
         }
 
-        // 3. Cache lookup
-        let cache_key = CacheKey {
+        // 3. Cache, then upstream
+        let key = CacheKey {
             domain: domain.to_lowercase(),
             qtype: qtype.into(),
-            qclass: DNSClass::IN.into(),
+            qclass: question.query_class().into(),
             dnssec_ok: query.edns.as_ref().map(|e| e.flags().dnssec_ok).unwrap_or(false),
-            ecs_subnet: None,
+            checking_disabled: query.metadata.checking_disabled,
         };
-
-        if let Some(cached) = self.cache.get(&cache_key) {
-            debug!("Cache hit: {} {} from {} (hits={})", domain, qtype, client_addr, cached.hits.load(std::sync::atomic::Ordering::Relaxed));
-            self.log_query(query_log, id, &domain, qtype, &client_addr, 2, start.elapsed());
-            // Rewrite response: update transaction ID + TTLs
-            let mut resp = cached.data.to_vec();
-            if resp.len() >= 2 {
-                resp[0] = (id >> 8) as u8;
-                resp[1] = (id & 0xFF) as u8;
+        let upstreams = || self.state.config.read().dns.upstreams.clone();
+        match self.resolver.resolve(key, &query, upstreams).await {
+            Some((bytes, source)) => {
+                debug!("Answered {} {} from {:?} in {:?}", domain, qtype, source, start.elapsed());
+                let status = if source == Source::Upstream { 3 } else { 2 };
+                self.log_query(query_log, id, &domain, qtype, &client_addr, status, start.elapsed());
+                QueryResult::Response(bytes)
             }
-            // Decrement TTLs by elapsed time since caching (RFC 1035 §4.1.3)
-            let elapsed_secs = cached.cached_at.elapsed().as_secs() as u32;
-            if elapsed_secs > 0
-                && let Ok(mut msg) = Message::from_vec(&resp) {
-                    decrement_ttls(&mut msg, elapsed_secs);
-                    if let Ok(updated) = msg.to_vec() {
-                        resp = updated;
-                    }
-                }
-            return QueryResult::Response(resp);
-        }
-
-        // 4. Forward to upstream — the WHOLE attempt (all upstreams, plus each
-        // upstream's UDP→TCP fallback) is bounded by one overall deadline so
-        // timeouts can't compound to tens of seconds when upstreams fail.
-        let response = self
-            .forward_attempt(&query, upstreams, UPSTREAM_ATTEMPT_TIMEOUT, DEFAULT_TIMEOUT)
-            .await;
-
-        let mut response = match response {
-            Some(response) => response,
             None => {
                 warn!("All upstreams failed for {} {} from {}", domain, qtype, client_addr);
                 self.log_query(query_log, id, &domain, qtype, &client_addr, 5, start.elapsed());
-                return make_error_response(id, &query, ResponseCode::ServFail);
+                make_error_response(id, &query, ResponseCode::ServFail)
             }
-        };
-
-        // We answer as a recursive forwarder: recursion is available here
-        // (whatever the upstream says) and the answer is not authoritative.
-        response.metadata.recursion_available = true;
-        response.metadata.authoritative = false;
-
-        let response_bytes = match response.to_vec() {
-            Ok(b) => b,
-            Err(_) => {
-                self.log_query(query_log, id, &domain, qtype, &client_addr, 5, start.elapsed());
-                return make_error_response(id, &query, ResponseCode::ServFail);
-            }
-        };
-
-        // Compute cache TTL: min answer TTL, SOA TTL on negative
-        // responses (RFC 2308), or 0 (no cache) on SERVFAIL.
-        let elapsed_secs = start.elapsed().as_secs() as u32;
-        let ttl = cache_ttl_secs(&response).saturating_sub(elapsed_secs);
-
-        // Don't cache SERVFAIL or zero-TTL responses
-        if ttl > 0 {
-            let cached = CachedResponse {
-                data: Arc::from(response_bytes.as_slice()),
-                cached_at: Instant::now(),
-                original_ttl: ttl,
-                ttl,
-                qtype: qtype.into(),
-                qclass: DNSClass::IN.into(),
-                hits: Default::default(),
-            };
-            self.cache.insert(cache_key.clone(), cached);
         }
-
-        debug!("Forwarded {} {} in {:?} (cached_ttl={}s)",
-            domain, qtype, start.elapsed(), ttl);
-
-        self.log_query(query_log, id, &domain, qtype, &client_addr, 3, start.elapsed());
-        QueryResult::Response(response_bytes)
-    }
-
-    /// Try every configured upstream for `query`, returning the first success.
-    /// The whole attempt is bounded by an `overall` deadline so per-attempt
-    /// UDP→TCP fallback and multiple upstreams cannot compound the worst-case
-    /// latency when upstreams are slow or failing. Each upstream gets at most
-    /// `per_attempt` (capped by the remaining overall budget), so a slow or
-    /// failing upstream still leaves time for the next one; the last upstream
-    /// gets whatever budget remains.
-    async fn forward_attempt(
-        &self,
-        query: &Message,
-        upstreams: Vec<DnsUpstream>,
-        per_attempt: Duration,
-        overall: Duration,
-    ) -> Option<Message> {
-        let start = Instant::now();
-        let deadline = Instant::now() + overall;
-        let attempt = async {
-            let last = upstreams.len().saturating_sub(1);
-            for (i, upstream) in upstreams.iter().enumerate() {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let budget = if i == last { remaining } else { per_attempt.min(remaining) };
-                match self.forwarder.forward(query, upstream, budget).await {
-                    Ok(response) => {
-                        debug!("Upstream {} answered in {:?}",
-                            upstream_label(upstream), start.elapsed());
-                        return Some(response);
-                    }
-                    Err(e) => {
-                        debug!("Upstream {} failed: {} ({:?})",
-                            upstream_label(upstream), e, start.elapsed());
-                    }
-                }
-            }
-            None
-        };
-        // The outer timeout is the hard cap; cancelling the attempt drops any
-        // in-flight forward (safe: sockets and streams are closed on drop; a
-        // DoT query left in the pipeline is swept by its stale-pending timer).
-        tokio::time::timeout(overall, attempt).await.ok().flatten()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,35 +177,6 @@ impl QueryRouter {
 /// being answered with a blocking response.
 fn blocking_applies(mode: BlockingMode) -> bool {
     mode != BlockingMode::Disabled
-}
-
-/// Compute the cache TTL (seconds) for an upstream response.
-/// - Positive answers: min TTL across answers (minus elapsed, caller handles).
-/// - Negative responses (NXDOMAIN/NODATA): SOA TTL from authority (RFC 2308).
-/// - SERVFAIL: 0 (must not be cached — a transient upstream failure should
-///   not be served to clients for 60s).
-fn cache_ttl_secs(response: &Message) -> u32 {
-    if response.metadata.response_code == ResponseCode::ServFail {
-        return 0;
-    }
-    if !response.answers.is_empty() {
-        return response.answers.iter().map(|r| r.ttl).min().unwrap_or(0);
-    }
-    // Negative response: use SOA TTL (or 0 if absent → don't cache)
-    response.authorities.iter()
-        .filter(|r| r.record_type() == RecordType::SOA)
-        .map(|r| r.ttl)
-        .min()
-        .unwrap_or(0)
-}
-
-/// Decrement TTLs across answers, authorities and additionals by `elapsed`
-/// seconds (saturating at 0), per RFC 1035 §4.1.3. All three sections must
-/// age so the client sees consistent TTLs.
-fn decrement_ttls(msg: &mut Message, elapsed: u32) {
-    for rec in msg.answers.iter_mut().chain(msg.authorities.iter_mut()).chain(msg.additionals.iter_mut()) {
-        rec.ttl = rec.ttl.saturating_sub(elapsed);
-    }
 }
 
 fn make_blocked_response(id: u16, query: &Message, mode: BlockingMode, qtype: RecordType, blocking_ip: std::net::IpAddr) -> QueryResult {
@@ -466,13 +314,6 @@ fn add_edns0(msg: &mut Message) {
     msg.set_edns(edns);
 }
 
-fn upstream_label(upstream: &DnsUpstream) -> String {
-    match upstream {
-        DnsUpstream::Plain { address, port } => format!("{}:{}", address, port),
-        DnsUpstream::Tls { address, port, hostname } => format!("tls://{}:{}#{}", address, port, hostname),
-    }
-}
-
 // =============================================================================
 // Rate Limiter
 // =============================================================================
@@ -578,100 +419,6 @@ mod tests {
         assert!(blocking_applies(BlockingMode::Nodata));
         assert!(blocking_applies(BlockingMode::Ip));
         assert!(!blocking_applies(BlockingMode::Disabled));
-    }
-
-    fn soa_record(ttl: u32) -> hickory_proto::rr::Record {
-        use hickory_proto::rr::rdata::SOA;
-        use hickory_proto::rr::{Name as RrName, RData};
-        hickory_proto::rr::Record::from_rdata(
-            RrName::from_utf8("example.com").unwrap(),
-            ttl,
-            RData::SOA(SOA::new(
-                RrName::from_utf8("ns1.example.com").unwrap(),
-                RrName::from_utf8("hostmaster.example.com").unwrap(),
-                1, 3600, 600, 86400, ttl,
-            )),
-        )
-    }
-
-    // ── Test: negative responses use SOA TTL (RFC 2308) ─────────────────
-    #[test]
-    fn test_cache_ttl_uses_soa_on_negative() {
-        // NXDOMAIN with SOA (TTL=300) in authority
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::NXDomain;
-        msg.add_authority(soa_record(300));
-        assert_eq!(cache_ttl_secs(&msg), 300, "NXDOMAIN should use SOA TTL");
-
-        // NODATA (NoError, no answers) with SOA (TTL=120)
-        let mut nodata = Message::response(1, OpCode::Query);
-        nodata.metadata.response_code = ResponseCode::NoError;
-        nodata.add_authority(soa_record(120));
-        assert_eq!(cache_ttl_secs(&nodata), 120, "NODATA should use SOA TTL");
-    }
-
-    // ── Test: SERVFAIL must not be cached ────────────────────────────────
-    #[test]
-    fn test_cache_ttl_servfail_not_cached() {
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::ServFail;
-        assert_eq!(cache_ttl_secs(&msg), 0, "SERVFAIL must not be cached");
-    }
-
-    // ── Test: positive answers use min answer TTL ────────────────────────
-    #[test]
-    fn test_cache_ttl_positive_uses_min_answer() {
-        use hickory_proto::rr::RData;
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.add_answer(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("example.com").unwrap(),
-            300,
-            RData::A(hickory_proto::rr::rdata::A::new(1, 2, 3, 4)),
-        ));
-        msg.add_answer(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("example.com").unwrap(),
-            120,
-            RData::A(hickory_proto::rr::rdata::A::new(5, 6, 7, 8)),
-        ));
-        assert_eq!(cache_ttl_secs(&msg), 120, "min answer TTL wins");
-    }
-
-    // ── Test: empty response without SOA → no cache ─────────────────────
-    #[test]
-    fn test_cache_ttl_negative_without_soa_not_cached() {
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.metadata.response_code = ResponseCode::NXDomain;
-        assert_eq!(cache_ttl_secs(&msg), 0, "negative response without SOA must not be cached");
-    }
-
-    // ── Test: TTL decrement applies to answers, authorities, additionals ─
-    #[test]
-    fn test_decrement_ttls_all_sections() {
-        use hickory_proto::rr::RData;
-        let mut msg = Message::response(1, OpCode::Query);
-        msg.add_answer(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("a.example.com").unwrap(), 100,
-            RData::A(hickory_proto::rr::rdata::A::new(1, 2, 3, 4)),
-        ));
-        msg.add_authority(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("ns.example.com").unwrap(), 200,
-            RData::A(hickory_proto::rr::rdata::A::new(9, 9, 9, 9)),
-        ));
-        msg.add_additional(hickory_proto::rr::Record::from_rdata(
-            Name::from_utf8("ns.example.com").unwrap(), 300,
-            RData::A(hickory_proto::rr::rdata::A::new(5, 6, 7, 8)),
-        ));
-
-        decrement_ttls(&mut msg, 30);
-        assert_eq!(msg.answers[0].ttl, 70, "answer TTL decremented");
-        assert_eq!(msg.authorities[0].ttl, 170, "authority TTL decremented");
-        assert_eq!(msg.additionals[0].ttl, 270, "additional TTL decremented");
-
-        // Saturating: TTL smaller than elapsed → 0
-        decrement_ttls(&mut msg, 1000);
-        assert_eq!(msg.answers[0].ttl, 0);
-        assert_eq!(msg.authorities[0].ttl, 0);
-        assert_eq!(msg.additionals[0].ttl, 0);
     }
 
     // ── Test: error responses echo the question (B13) ────────────────────
@@ -814,108 +561,6 @@ mod tests {
         } else {
             panic!("expected A record (NULL fallback)");
         }
-    }
-
-    // ── Test 34: forward_attempt is bounded by an OVERALL deadline ────────
-    // A blackhole UDP endpoint accepts datagrams but never replies; TCP to the
-    // same port is refused. Without an overall deadline, two such upstreams
-    // would each burn the full per-attempt timeout (2× per_attempt); with the
-    // deadline the attempt must give up at ~overall regardless of per_attempt.
-    #[tokio::test]
-    async fn test_forward_attempt_bounded_by_overall_deadline() {
-        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        blackhole.set_nonblocking(true).unwrap();
-        let addr = blackhole.local_addr().unwrap();
-
-        let cfg = crate::config::Config {
-            dns: crate::config::DnsConfig {
-                upstreams: vec![
-                    crate::config::DnsUpstream::Plain { address: addr.ip(), port: addr.port() },
-                    crate::config::DnsUpstream::Plain { address: addr.ip(), port: addr.port() },
-                ],
-                ..Default::default()
-            },
-            database: crate::config::DatabaseConfig {
-                gravity_db: ":memory:".into(),
-                nimbus_db: ":memory:".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let upstreams = cfg.dns.upstreams.clone();
-        let db = crate::database::Database::open(&cfg.database).unwrap();
-        let state = std::sync::Arc::new(crate::AppState::new(cfg, db));
-        let blocking = std::sync::Arc::new(
-            crate::blocking::BlockingEngine::load(&state.database.gravity, &state.config.read()).unwrap(),
-        );
-        let cache = std::sync::Arc::new(DnsCache::new(100));
-        let dot = std::sync::Arc::new(DotManager::new());
-        let router = QueryRouter::new(state, cache, dot, blocking);
-
-        let query = query_a("deadline.test");
-        let start = std::time::Instant::now();
-        // per_attempt (1s) is far larger than the overall deadline (300ms);
-        // the sequential per-upstream loop would take ~2s.
-        let result = router
-            .forward_attempt(&query, upstreams, Duration::from_secs(1), Duration::from_millis(300))
-            .await;
-        assert!(result.is_none(), "blackhole upstreams must yield no response");
-        assert!(
-            start.elapsed() < Duration::from_millis(900),
-            "overall deadline must bound the attempt, took {:?}",
-            start.elapsed()
-        );
-    }
-
-    // ── A timing-out first upstream must leave budget for the second ─────
-    #[tokio::test]
-    async fn test_forward_attempt_fails_over_after_slow_upstream() {
-        // Upstream 1: accepts datagrams, never replies (TCP refused).
-        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dead = blackhole.local_addr().unwrap();
-        // Upstream 2: answers every query with an empty NOERROR response.
-        let good = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let good_addr = good.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok((n, src)) = good.recv_from(&mut buf).await {
-                let q = Message::from_vec(&buf[..n]).unwrap();
-                let mut r = Message::response(q.metadata.id, OpCode::Query);
-                for qq in &q.queries {
-                    r.add_query(qq.clone());
-                }
-                let _ = good.send_to(&r.to_vec().unwrap(), src).await;
-            }
-        });
-
-        let cfg = crate::config::Config {
-            database: crate::config::DatabaseConfig {
-                gravity_db: ":memory:".into(),
-                nimbus_db: ":memory:".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let upstreams = vec![
-            crate::config::DnsUpstream::Plain { address: dead.ip(), port: dead.port() },
-            crate::config::DnsUpstream::Plain { address: good_addr.ip(), port: good_addr.port() },
-        ];
-        let db = crate::database::Database::open(&cfg.database).unwrap();
-        let state = std::sync::Arc::new(crate::AppState::new(cfg, db));
-        let blocking = std::sync::Arc::new(
-            crate::blocking::BlockingEngine::load(&state.database.gravity, &state.config.read()).unwrap(),
-        );
-        let router = QueryRouter::new(
-            state,
-            std::sync::Arc::new(DnsCache::new(100)),
-            std::sync::Arc::new(DotManager::new()),
-            blocking,
-        );
-
-        let result = router
-            .forward_attempt(&query_a("failover.test."), upstreams, Duration::from_millis(200), Duration::from_secs(2))
-            .await;
-        assert!(result.is_some(), "second upstream must answer within the overall budget");
     }
 
     // ── RateLimiter: per-client QPS window ────────────────────────────────

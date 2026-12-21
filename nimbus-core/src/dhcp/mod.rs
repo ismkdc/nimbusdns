@@ -332,6 +332,10 @@ impl IpPool {
         }
         None
     }
+    /// Allocate `ip` if it is in the pool and free.
+    fn take(&mut self, ip: Ipv4Addr, declined: &HashSet<u32>) -> bool {
+        self.contains(ip) && !declined.contains(&u32::from(ip)) && self.allocated.insert(u32::from(ip))
+    }
     fn mark_allocated(&mut self, ip: Ipv4Addr) {
         let ip_u32 = u32::from(ip);
         if ip_u32 >= self.start && ip_u32 <= self.end {
@@ -619,7 +623,13 @@ fn process_dhcp_message(server: &DhcpServer, msg: &Message) -> Option<Message> {
                     Some(ip) => ip,
                     None => {
                         let excluded = server.excluded.read();
-                        match server.pool.write().next_available(&excluded) {
+                        let mut pool = server.pool.write();
+                        // The client's previous address, if it is still free,
+                        // so devices keep theirs after a lease has expired.
+                        match requested
+                            .filter(|ip| pool.take(*ip, &excluded))
+                            .or_else(|| pool.next_available(&excluded))
+                        {
                             Some(ip) => ip,
                             None => {
                                 warn!("DHCP pool exhausted for {:02x?}", mac);
@@ -1564,6 +1574,35 @@ mod tests {
         p.mark_allocated(ip("10.0.0.255")); // outside range
         // Should not affect allocation — next_available still starts at 10.0.0.1
         assert_eq!(p.next_available(&HashSet::new()), Some(ip("10.0.0.1")));
+    }
+
+    #[test]
+    fn test_pool_take_only_free_addresses() {
+        let mut p = pool("10.0.0.1", "10.0.0.5");
+        let none = HashSet::new();
+        assert!(p.take(ip("10.0.0.3"), &none));
+        assert!(!p.take(ip("10.0.0.3"), &none), "already allocated");
+        assert!(!p.take(ip("10.0.0.9"), &none), "outside the pool");
+        assert!(!p.take(ip("10.0.0.4"), &HashSet::from([ipu("10.0.0.4")])), "declined");
+    }
+
+    // A returning client gets the address it asks for when that is free.
+    #[test]
+    fn test_discover_honours_requested_address() {
+        let server = make_server();
+        let mut msg = sample_discover();
+        let want = ip("192.168.1.150");
+        msg.opts_mut().insert(dhcproto::v4::DhcpOption::RequestedIpAddress(want));
+        assert_eq!(process_dhcp_message(&server, &msg).unwrap().yiaddr(), want);
+        // Not for a second client while the offer stands.
+        let mut other = dhcproto::v4::Message::new_with_id(
+            2, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED, &[2, 0, 0, 0, 0, 9],
+        );
+        other.set_opcode(dhcproto::v4::Opcode::BootRequest);
+        other.set_opts(msg.opts().clone());
+        let got = process_dhcp_message(&server, &other).unwrap().yiaddr();
+        assert_ne!(got, want);
     }
 
     // ======================================================================

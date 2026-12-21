@@ -6,7 +6,9 @@ mod cache;
 mod dot;
 mod forwarder;
 mod listener;
+mod resolver;
 mod router;
+mod wire;
 
 use std::sync::Arc;
 
@@ -51,8 +53,7 @@ pub async fn start(
     // Initialize DNS cache (after releasing config lock)
     let cache = Arc::new(DnsCache::new(cache_entries));
 
-    // Periodically sweep expired entries so they don't sit in the cache until
-    // it fills up and starts evicting live ones.
+    // Periodically drop entries too old to be served even as stale answers.
     {
         let cache = cache.clone();
         let mut shutdown = shutdown_rx.clone();
@@ -60,22 +61,20 @@ pub async fn start(
             let mut sweep = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 tokio::select! {
-                    _ = sweep.tick() => { cache.purge_expired(); }
+                    _ = sweep.tick() => { cache.purge_dead(); }
                     _ = shutdown.changed() => break,
                 }
             }
         });
     }
 
-    // Initialize query router (binds forwarding UDP socket)
-    let mut router = QueryRouter::new(
+    // Initialize query router
+    let router = Arc::new(QueryRouter::new(
         state.clone(),
         cache.clone(),
         dot_manager.clone(),
         blocking.clone(),
-    );
-    router.init().await?;
-    let router = Arc::new(router);
+    ));
 
     // Start DNS listener with graceful shutdown support
     listener::start(bind_addr, router.clone(), max_concurrent_queries, max_concurrent_per_client, shutdown_rx.clone()).await?;

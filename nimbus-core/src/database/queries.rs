@@ -183,6 +183,14 @@ impl QueryDb {
         self.conn.analyze()
     }
 
+    /// Whether the database answers at all (health check).
+    pub fn ping(&self) -> Result<(), DatabaseError> {
+        self.conn.with_conn(|conn| Ok(conn.query_row("SELECT 1 FROM queries LIMIT 1", [], |_| Ok(())).or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(()),
+            e => Err(e),
+        })?))
+    }
+
     /// Get total number of queries today
     pub fn todays_queries(&self) -> Result<i64, DatabaseError> {
         let today = chrono::Utc::now().date_naive();

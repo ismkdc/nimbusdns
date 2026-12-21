@@ -29,7 +29,6 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// TCP connect timeout. Without it a blackholed SYN blocks the connection
 /// task for the kernel's full SYN retry period (~2 minutes on Linux).
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_DNS_SIZE: usize = 4096;
 const CHANNEL_BOUND: usize = 128;
 /// Close a connection that has carried no traffic for this long. NATs
 /// (CGNAT in particular) silently drop idle TCP mappings, so a connection
@@ -114,7 +113,10 @@ impl DotManager {
     fn build_tls_config() -> ClientConfig {
         let mut root_store = rustls::RootCertStore::empty();
         load_native_roots(&mut root_store);
-        ClientConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default TLS versions")
             .with_root_certificates(root_store)
             .with_no_client_auth()
     }
@@ -548,7 +550,9 @@ async fn read_dns_response(
     reader.read_exact(&mut len_buf).await?;
     let response_len = u16::from_be_bytes(len_buf) as usize;
 
-    if response_len == 0 || response_len > MAX_DNS_SIZE {
+    // Any other length is valid: refusing a large answer here would close the
+    // connection and fail every other query on it.
+    if response_len == 0 {
         return Err(DotError::ConnectionClosed);
     }
 

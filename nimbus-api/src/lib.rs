@@ -878,7 +878,7 @@ async fn get_system_info() -> (StatusCode, Json<serde_json::Value>) {
 async fn get_health(State(state): State<Arc<InternalState>>) -> (StatusCode, Json<serde_json::Value>) {
     // Actually probe the DB instead of always reporting healthy (B9).
     let db = state.app_state.database.nimbus_db.clone();
-    let db_ok = db_blocking(move || db.todays_queries()).await.is_ok();
+    let db_ok = db_blocking(move || db.ping()).await.is_ok();
     let status = if db_ok { "healthy" } else { "degraded" };
     api_ok(HealthInfo {
         status: status.to_string(),
@@ -1061,8 +1061,15 @@ fn strip_secrets_from_config(json: &mut serde_json::Value) {
 /// Serialize the full Config to TOML and write to the config file.
 fn write_config_file(config: &nimbus_core::config::Config, path: &std::path::Path) -> Result<(), String> {
     let toml_str = toml::to_string_pretty(config).map_err(|e| format!("TOML serialize: {}", e))?;
-    std::fs::write(path, toml_str).map_err(|e| format!("Write {}: {}", path.display(), e))?;
-    Ok(())
+    // Replace the file in one step: a crash halfway through a plain write
+    // leaves a truncated config, and the server then refuses to start. When
+    // the file itself is a Docker bind mount it can't be replaced; write in place.
+    let tmp = path.with_extension("toml.tmp");
+    if std::fs::write(&tmp, &toml_str).and_then(|()| std::fs::rename(&tmp, path)).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, toml_str).map_err(|e| format!("Write {}: {}", path.display(), e))
 }
 
 // =============================================================================
@@ -1259,10 +1266,9 @@ async fn get_blocklist_status(State(state): State<Arc<InternalState>>) -> Result
 async fn post_blocklist_refresh(State(state): State<Arc<InternalState>>) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let gravity = state.app_state.database.gravity.clone();
     let url = state.app_state.config.read().blocking.source_url.clone();
+    let engine = state.app_state.blocking.clone();
     tokio::spawn(async move {
-        if let Err(e) = nimbus_core::blocking::fetcher::fetch_and_import(gravity, &url).await {
-            tracing::warn!("Blocklist refresh failed: {}", e);
-        }
+        nimbus_core::blocking::fetcher::refresh(gravity, &url, engine).await;
     });
     Ok(api_ok(serde_json::json!({"status": "refresh_started"})))
 }

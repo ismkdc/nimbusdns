@@ -2,61 +2,60 @@
 // DNS Response Cache - TTL-based expiration with O(1) get
 // =============================================================================
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tracing::{debug, trace};
 
 /// Minimum spacing between full expired-entry scans of a full cache.
 const PURGE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long an expired entry is kept to be served when upstreams fail
+/// (RFC 8767 suggests one to three days).
+const STALE_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// After a failed refresh, the stale entry is served without asking the
+/// upstreams again for this long (RFC 8767 §5: no more than every 30 s).
+const FAILURE_RECHECK: Duration = Duration::from_secs(30);
 
-/// A cached DNS response
-#[derive(Debug)]
+/// A cached DNS response (cheap to clone: the bytes are shared)
+#[derive(Debug, Clone)]
 pub struct CachedResponse {
-    /// The raw DNS response bytes (shared, cheap clone)
+    /// The raw DNS response bytes
     pub data: Arc<[u8]>,
+    /// Where the record TTLs are in `data` (see `wire::ttl_offsets`)
+    pub ttl_offsets: Arc<[u16]>,
     /// When this entry was cached
     pub cached_at: Instant,
-    /// Original TTL from the response (seconds)
-    pub original_ttl: u32,
-    /// Current effective TTL (may be adjusted)
+    /// Seconds the entry is fresh for
     pub ttl: u32,
-    /// Query type (A, AAAA, etc.)
-    pub qtype: u16,
-    /// Query class (IN = 1)
-    pub qclass: u16,
-    /// Number of times this cache entry was hit
-    pub hits: AtomicU64,
-}
-
-impl Clone for CachedResponse {
-    fn clone(&self) -> Self {
-        Self {
-            data: self.data.clone(),
-            cached_at: self.cached_at,
-            original_ttl: self.original_ttl,
-            ttl: self.ttl,
-            qtype: self.qtype,
-            qclass: self.qclass,
-            hits: AtomicU64::new(self.hits.load(Ordering::Relaxed)),
-        }
-    }
+    /// When refreshing this entry from upstream last failed
+    pub refresh_failed_at: Option<Instant>,
 }
 
 impl CachedResponse {
+    pub fn new(data: Arc<[u8]>, ttl_offsets: Arc<[u16]>, ttl: u32) -> Self {
+        Self { data, ttl_offsets, cached_at: Instant::now(), ttl, refresh_failed_at: None }
+    }
+
     pub fn is_expired(&self) -> bool {
         self.cached_at.elapsed() > Duration::from_secs(self.ttl as u64)
     }
 
-    pub fn remaining_ttl(&self) -> Duration {
-        let max = Duration::from_secs(self.ttl as u64);
-        max.saturating_sub(self.cached_at.elapsed())
+    /// Too old even to be served as a stale answer.
+    fn is_dead(&self) -> bool {
+        self.cached_at.elapsed() > Duration::from_secs(self.ttl as u64) + STALE_WINDOW
     }
 
-    pub fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
+    /// Whole seconds spent in the cache.
+    pub fn age_secs(&self) -> u32 {
+        u32::try_from(self.cached_at.elapsed().as_secs()).unwrap_or(u32::MAX)
+    }
+
+    pub fn refresh_failed_recently(&self) -> bool {
+        self.refresh_failed_at.is_some_and(|t| t.elapsed() < FAILURE_RECHECK)
     }
 }
 
@@ -67,16 +66,24 @@ pub struct CacheKey {
     pub qtype: u16,
     pub qclass: u16,
     pub dnssec_ok: bool,
-    pub ecs_subnet: Option<u32>,
+    /// CD bit: such answers may hold data that failed DNSSEC validation, so
+    /// they must not be given to clients that did not ask for it.
+    pub checking_disabled: bool,
 }
 
-/// DNS cache with TTL-based expiration and O(1) get.
-/// No LRU queue maintenance on hot path - only periodic cleanup during insert.
+/// Insertion order of the entries, oldest first.
+type Order = VecDeque<(CacheKey, Instant)>;
+
+/// DNS cache with TTL-based expiration and O(1) get. Lookups only touch the
+/// sharded map; inserts (one per upstream answer) are serialized by `order`,
+/// which keeps the capacity exact and makes eviction oldest-first.
 pub struct DnsCache {
     entries: DashMap<CacheKey, CachedResponse>,
     max_entries: usize,
+    /// May hold keys that were replaced or purged since; those are skipped.
+    order: Mutex<Order>,
     /// When a full cache last scanned for expired entries (None: never).
-    last_purge: parking_lot::Mutex<Option<Instant>>,
+    last_purge: Mutex<Option<Instant>>,
     total_hits: AtomicU64,
     total_misses: AtomicU64,
 }
@@ -87,60 +94,68 @@ impl DnsCache {
         Self {
             entries: DashMap::new(),
             max_entries,
-            last_purge: parking_lot::Mutex::new(None),
+            order: Mutex::default(),
+            last_purge: Mutex::new(None),
             total_hits: AtomicU64::new(0),
             total_misses: AtomicU64::new(0),
         }
     }
 
-    /// O(1) lookup - no LRU queue maintenance on hot path
+    /// A fresh entry. An expired one stays in the map for `get_stale`.
     pub fn get(&self, key: &CacheKey) -> Option<CachedResponse> {
         let entry = self.entries.get(key)?;
-
         if entry.is_expired() {
-            let key = entry.key().clone();
-            drop(entry);
-            self.entries.remove(&key);
             self.total_misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-
-        entry.record_hit();
         self.total_hits.fetch_add(1, Ordering::Relaxed);
         Some(entry.value().clone())
     }
 
-    /// Insert a new entry, evicting entries (O(1) each) if over capacity.
+    /// An entry whether fresh or expired, unless it is past the stale window.
+    pub fn get_stale(&self, key: &CacheKey) -> Option<CachedResponse> {
+        self.entries.get(key).filter(|e| !e.is_dead()).map(|e| e.value().clone())
+    }
+
+    /// Note that upstreams could not refresh this entry.
+    pub fn mark_refresh_failed(&self, key: &CacheKey) {
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            entry.refresh_failed_at = Some(Instant::now());
+        }
+    }
+
+    /// Insert a new entry, evicting the oldest ones if at capacity.
     pub fn insert(&self, key: CacheKey, response: CachedResponse) {
-        // Remove old entry if exists (O(1) in DashMap)
-        self.entries.remove(&key);
-
-        // A full cache is usually full of expired entries (they are otherwise
-        // only dropped when the same key is looked up again), so reclaim those
-        // first before evicting anything still live.
-        if self.entries.len() >= self.max_entries && self.purge_due() {
-            self.purge_expired();
+        if self.max_entries == 0 {
+            return;
         }
-
-        // Probabilistic eviction: sample up to 8 entries, evict oldest sampled.
-        // Loops because under concurrency multiple threads may select the same
-        // oldest candidate — `remove` returns None for all but one, so we keep
-        // evicting until the map is actually under capacity again.
-        while self.entries.len() >= self.max_entries {
-            self.evict_one();
+        let mut order = self.order.lock();
+        if !self.entries.contains_key(&key) {
+            // Reclaim expired entries before evicting anything still live.
+            if self.entries.len() >= self.max_entries && self.purge_due() {
+                self.purge(CachedResponse::is_expired);
+            }
+            while self.entries.len() >= self.max_entries {
+                let Some((oldest, at)) = order.pop_front() else { break };
+                self.entries.remove_if(&oldest, |_, v| v.cached_at == at);
+            }
         }
-
+        order.push_back((key.clone(), response.cached_at));
         self.entries.insert(key, response);
+
+        // Drop keys that are gone or were refreshed once they outnumber the
+        // real ones: O(n), at most once every `max_entries` inserts.
+        if order.len() > self.max_entries.saturating_mul(2).saturating_add(64) {
+            order.retain(|(k, at)| self.entries.get(k).is_some_and(|e| e.cached_at == *at));
+        }
     }
 
     /// Whether a full cache may scan for expired entries now. The scan is
     /// O(n) and locks every shard; a cache full of live entries would
     /// otherwise rescan on every miss without freeing anything, so it runs
-    /// at most once per PURGE_INTERVAL (sampled eviction covers the rest).
+    /// at most once per PURGE_INTERVAL (oldest-first eviction covers the rest).
     fn purge_due(&self) -> bool {
-        let Some(mut last) = self.last_purge.try_lock() else {
-            return false; // another insert is purging right now
-        };
+        let mut last = self.last_purge.lock();
         let now = Instant::now();
         if last.is_some_and(|t| now.duration_since(t) < PURGE_INTERVAL) {
             return false;
@@ -149,28 +164,17 @@ impl DnsCache {
         true
     }
 
-    /// Evict one entry by sampling up to 8 candidates and dropping the oldest.
-    /// This is O(1) — a constant number of iterations — instead of the previous
-    /// full-map scan on every insert. Expired entries are removed lazily by `get`.
-    fn evict_one(&self) {
-        let candidates: Vec<(CacheKey, std::time::Instant)> = self.entries
-            .iter()
-            .take(8)
-            .map(|e| (e.key().clone(), e.value().cached_at))
-            .collect();
-        if let Some((k, _)) = candidates.into_iter().min_by_key(|(_, t)| *t) {
-            self.entries.remove(&k);
-            trace!("Evicted cache entry (probabilistic)");
-        }
+    /// Drop every entry too old to serve even as stale. Returns how many.
+    pub fn purge_dead(&self) -> usize {
+        self.purge(CachedResponse::is_dead)
     }
 
-    /// Drop every expired entry. Returns how many were removed.
-    pub fn purge_expired(&self) -> usize {
+    fn purge(&self, drop: impl Fn(&CachedResponse) -> bool) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|_, v| !v.is_expired());
+        self.entries.retain(|_, v| !drop(v));
         let removed = before.saturating_sub(self.entries.len());
         if removed > 0 {
-            trace!("Purged {} expired cache entries", removed);
+            trace!("Purged {} cache entries", removed);
         }
         removed
     }
@@ -192,6 +196,8 @@ impl DnsCache {
     }
 
     pub fn clear(&self) {
+        let mut order = self.order.lock();
+        order.clear();
         self.entries.clear();
         debug!("DNS cache cleared");
     }
@@ -236,20 +242,17 @@ mod tests {
             qtype: 1,   // A
             qclass: 1,  // IN
             dnssec_ok: false,
-            ecs_subnet: None,
+            checking_disabled: false,
         }
     }
 
     fn make_response(ttl: u32) -> CachedResponse {
-        CachedResponse {
-            data: Arc::from(vec![0u8; 16]),
-            cached_at: Instant::now(),
-            original_ttl: ttl,
-            ttl,
-            qtype: 1,
-            qclass: 1,
-            hits: AtomicU64::new(0),
-        }
+        CachedResponse::new(Arc::from(vec![0u8; 16]), Arc::from([]), ttl)
+    }
+
+    /// An entry cached `age` seconds ago.
+    fn aged(ttl: u32, age: u64) -> CachedResponse {
+        CachedResponse { cached_at: Instant::now() - Duration::from_secs(age), ..make_response(ttl) }
     }
 
     // ── Test 14: insert → get hit, hits counter increments ──────────────
@@ -279,44 +282,29 @@ mod tests {
         assert_eq!(stats.misses, 0);
     }
 
-    // ── Test 16: ttl=0 → is_expired, get → None, entry evicted ─────────
+    // ── Test 16: an expired entry is only available as stale ────────────
     #[test]
-    fn test_expired_ttl_zero() {
+    fn test_expired_is_a_miss_but_stays_as_stale() {
         let cache = DnsCache::new(10);
         let key = make_key("gone.com");
-        // TTL = 0 means already expired
-        let resp = CachedResponse {
-            data: Arc::from(vec![0u8; 16]),
-            cached_at: Instant::now() - Duration::from_secs(1), // cached 1s ago
-            original_ttl: 0,
-            ttl: 0,
-            qtype: 1,
-            qclass: 1,
-            hits: AtomicU64::new(0),
-        };
-        cache.insert(key.clone(), resp);
-        // Get should return None and remove the entry
-        let got = cache.get(&key);
-        assert!(got.is_none());
-        // Entry should be gone
-        assert_eq!(cache.len(), 0);
+        cache.insert(key.clone(), aged(5, 10));
+        assert!(cache.get(&key).is_none());
+        assert_eq!(cache.stats().misses, 1);
+        let stale = cache.get_stale(&key).expect("kept for serve-stale");
+        assert!(!stale.refresh_failed_recently());
+        cache.mark_refresh_failed(&key);
+        assert!(cache.get_stale(&key).unwrap().refresh_failed_recently());
+        // A successful refresh clears the mark.
+        cache.insert(key.clone(), make_response(60));
+        assert!(!cache.get(&key).unwrap().refresh_failed_recently());
     }
 
-    // ── Test 17: remaining_ttl saturating (past → 0) ────────────────────
+    // ── Test 17: a cache of size 0 stores nothing (and must not hang) ───
     #[test]
-    fn test_remaining_ttl_saturating() {
-        let resp = CachedResponse {
-            data: Arc::from(vec![0u8; 16]),
-            cached_at: Instant::now() - Duration::from_secs(10), // cached 10s ago
-            original_ttl: 5,   // TTL was 5s, so expired
-            ttl: 5,
-            qtype: 1,
-            qclass: 1,
-            hits: AtomicU64::new(0),
-        };
-        // remaining_ttl should saturate to 0, not underflow
-        assert_eq!(resp.remaining_ttl(), Duration::from_secs(0));
-        assert!(resp.is_expired());
+    fn test_zero_capacity() {
+        let cache = DnsCache::new(0);
+        cache.insert(make_key("a.com"), make_response(60));
+        assert!(cache.is_empty());
     }
 
     // ── Test 18: max_entries=2, insert 3 → oldest evicted, len ≤ 2 ─────
@@ -375,7 +363,7 @@ mod tests {
         assert_eq!(&*got.data, b"second response");
     }
 
-    // ── Test 21: probabilistic eviction never drops the newest ────────────
+    // ── Test 21: eviction never drops the newest ────────────
     #[test]
     fn test_eviction_keeps_newest() {
         // With a small cache, inserting many entries must never drop the newest
@@ -436,7 +424,7 @@ mod tests {
             qtype: 1,
             qclass: 1,
             dnssec_ok: false,
-            ecs_subnet: None,
+            checking_disabled: false,
         }, make_response(60));
         cache.insert(make_key("other.com"), make_response(60));
         assert_eq!(cache.len(), 2);
@@ -448,18 +436,43 @@ mod tests {
         assert!(cache.get(&make_key("other.com")).is_some());
     }
 
-    // ── Test 25: purge_expired drops only expired entries ────────────────
+    // ── Test 25: the sweep keeps stale entries, drops dead ones ──────────
     #[test]
-    fn test_purge_expired() {
+    fn test_purge_dead() {
         let cache = DnsCache::new(10);
         cache.insert(make_key("live.com"), make_response(300));
-        cache.insert(make_key("dead1.com"), make_response(0));
-        cache.insert(make_key("dead2.com"), make_response(0));
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        cache.insert(make_key("stale.com"), aged(5, 3600));
+        assert_eq!(cache.purge_dead(), 0);
+        // `Instant` can't go back past boot on every machine.
+        let Some(long_ago) = Instant::now().checked_sub(STALE_WINDOW + Duration::from_secs(10)) else { return };
+        cache.insert(make_key("dead.com"), CachedResponse { cached_at: long_ago, ..make_response(5) });
+        assert!(cache.get_stale(&make_key("dead.com")).is_none());
+        assert_eq!(cache.purge_dead(), 1);
+        assert_eq!(cache.len(), 2);
+    }
 
-        assert_eq!(cache.purge_expired(), 2);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(&make_key("live.com")).is_some());
+    // ── Eviction is oldest-first across the whole cache ──────────────────
+    #[test]
+    fn test_eviction_is_oldest_first() {
+        let cache = DnsCache::new(100);
+        for i in 0..1000 {
+            cache.insert(make_key(&format!("h{i}.com")), make_response(300));
+        }
+        assert_eq!(cache.len(), 100);
+        for i in 900..1000 {
+            assert!(cache.get(&make_key(&format!("h{i}.com"))).is_some(), "h{i} evicted early");
+        }
+    }
+
+    // ── Refreshing the same names must not grow the order queue ──────────
+    #[test]
+    fn test_order_queue_is_bounded() {
+        let cache = DnsCache::new(10);
+        for i in 0..10_000 {
+            cache.insert(make_key(&format!("h{}.com", i % 5)), make_response(300));
+        }
+        assert!(cache.order.lock().len() <= 2 * 10 + 64);
+        assert_eq!(cache.len(), 5);
     }
 
     // ── Test 26: a full cache reclaims expired entries before live ones ──

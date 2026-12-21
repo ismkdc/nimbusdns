@@ -30,22 +30,7 @@ pub fn start(
     tokio::spawn(async move {
         info!("Blocklist fetcher started (source: {})", source_url);
 
-        let do_fetch = || async {
-            if let Err(e) = fetch_and_import(gravity.clone(), &source_url).await {
-                warn!("Blocklist fetch failed: {}", e);
-            } else if let Some(ref engine) = blocking_engine {
-                // BlockingLists::load (SQLite + reloading ~100k domains into
-                // memory) is CPU/IO heavy — run it on the blocking pool, never
-                // on an async worker where it would stall the whole runtime.
-                let engine = engine.clone();
-                let gravity = gravity.clone();
-                match tokio::task::spawn_blocking(move || engine.reload(&gravity)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => warn!("Blocking engine reload after fetch failed: {}", e),
-                    Err(e) => warn!("Blocking engine reload task failed: {}", e),
-                }
-            }
-        };
+        let do_fetch = || refresh(gravity.clone(), &source_url, blocking_engine.clone());
 
         let domain_count = gravity.total_blocked().unwrap_or(0);
         if domain_count == 0 {
@@ -75,6 +60,28 @@ pub fn start(
             }
         }
     });
+}
+
+/// Fetch and import the blocklist, then load it into the running engine:
+/// without the reload a refresh would only take effect after a restart.
+pub async fn refresh(
+    gravity: Arc<GravityDb>,
+    source_url: &str,
+    engine: Option<Arc<crate::blocking::BlockingEngine>>,
+) {
+    if let Err(e) = fetch_and_import(gravity.clone(), source_url).await {
+        warn!("Blocklist fetch failed: {}", e);
+        return;
+    }
+    let Some(engine) = engine else { return };
+    // BlockingLists::load (SQLite + reloading ~100k domains into memory) is
+    // CPU/IO heavy — run it on the blocking pool, never on an async worker
+    // where it would stall the whole runtime.
+    match tokio::task::spawn_blocking(move || engine.reload(&gravity)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Blocking engine reload after fetch failed: {}", e),
+        Err(e) => warn!("Blocking engine reload task failed: {}", e),
+    }
 }
 
 /// Fetch the blocklist from the given URL and import into gravity database.

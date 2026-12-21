@@ -55,6 +55,10 @@ pub struct AdlistEntry {
     pub date_modified: i64,
 }
 
+/// `adlist_id` of domains added one by one through the API; the downloaded
+/// list uses 0.
+const CUSTOM_ADLIST: i32 = -1;
+
 /// Gravity database manager - handles adlist blocking rules
 pub struct GravityDb {
     conn: SafeConnection,
@@ -202,9 +206,11 @@ impl GravityDb {
     pub fn replace_all_gravity(&self, domains: &[String]) -> Result<(), DatabaseError> {
         self.conn.with_conn(|conn| {
             let txn = conn.transaction()?;
-            txn.execute_batch("DELETE FROM gravity")?;
+            // Domains added by hand (CUSTOM_ADLIST) are not the list's to drop.
+            txn.execute("DELETE FROM gravity WHERE adlist_id != ?1", params![CUSTOM_ADLIST])?;
             let mut stmt = txn.prepare(
-                "INSERT INTO gravity (domain, adlist_id) VALUES (?1, 0)"
+                "INSERT INTO gravity (domain, adlist_id)
+                 SELECT ?1, 0 WHERE NOT EXISTS (SELECT 1 FROM gravity WHERE domain = ?1)"
             )?;
             for domain in domains {
                 stmt.execute(rusqlite::params![domain])?;
@@ -277,10 +283,14 @@ impl GravityDb {
     /// Add a single domain to the gravity blocklist
     pub fn add_gravity_domain(&self, domain: &str) -> Result<(), DatabaseError> {
         self.conn.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO gravity (domain, adlist_id) VALUES (?1, 0)",
-                rusqlite::params![domain],
+            // One row per domain, and it now belongs to the user.
+            let txn = conn.transaction()?;
+            txn.execute("DELETE FROM gravity WHERE domain = ?1", params![domain])?;
+            txn.execute(
+                "INSERT INTO gravity (domain, adlist_id) VALUES (?1, ?2)",
+                params![domain, CUSTOM_ADLIST],
             )?;
+            txn.commit()?;
             Ok(())
         })
     }
@@ -719,4 +729,18 @@ mod tests {
         assert!(db.get_adlists().unwrap().is_empty());
     }
 
+
+    #[test]
+    fn test_refresh_keeps_domains_added_by_hand() {
+        let db = GravityDb::open(Path::new(":memory:"), 1000).unwrap();
+        db.add_gravity_domain("mine.example").unwrap();
+        db.replace_all_gravity(&["old.example".into()]).unwrap();
+        db.replace_all_gravity(&["new.example".into(), "mine.example".into()]).unwrap();
+        let mut all = db.get_all_gravity_domains().unwrap();
+        all.sort();
+        all.dedup();
+        assert_eq!(all, ["mine.example", "new.example"]);
+        db.remove_gravity_domain("mine.example").unwrap();
+        assert_eq!(db.get_all_gravity_domains().unwrap(), ["new.example"]);
+    }
 }

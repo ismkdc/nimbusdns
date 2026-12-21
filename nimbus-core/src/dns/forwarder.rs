@@ -9,11 +9,13 @@ use std::time::Duration;
 use hickory_proto::op::Message;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::DnsUpstream;
 
 const MAX_DNS_SIZE: usize = 4096;
+/// Idle UDP sockets kept for reuse; a burst may open more for a moment.
+const MAX_IDLE_SOCKETS: usize = 64;
 
 /// A small pool of ephemeral UDP sockets. Sockets are bound once and reused
 /// (avoiding a `bind(0.0.0.0:0)` syscall per query); each socket is checked
@@ -36,27 +38,26 @@ impl SocketPool {
         UdpSocket::bind("0.0.0.0:0").await
     }
 
-    /// Return a socket to the pool for reuse.
+    /// Return a socket to the pool for reuse. Only for a socket whose query
+    /// was answered: on any other, the late answer would still arrive and be
+    /// read as the reply to the next query.
     fn release(&self, sock: UdpSocket) {
-        self.idle.lock().push_back(sock);
+        let mut idle = self.idle.lock();
+        if idle.len() < MAX_IDLE_SOCKETS {
+            idle.push_back(sock);
+        }
     }
 }
 
-/// DNS forwarder - opens ephemeral UDP socket per query to avoid ID collisions
+/// Sends queries upstream over UDP (falling back to TCP) or DoT
 pub struct DnsForwarder {
     dot_manager: Arc<super::dot::DotManager>,
-    upstreams: Vec<DnsUpstream>,
     udp_pool: SocketPool,
 }
 
 impl DnsForwarder {
-    pub fn new(dot_manager: Arc<super::dot::DotManager>, upstreams: Vec<DnsUpstream>) -> Self {
-        Self { dot_manager, upstreams, udp_pool: SocketPool::new() }
-    }
-
-    pub async fn init(&mut self) -> anyhow::Result<()> {
-        info!("DNS forwarder initialized ({} upstreams, ephemeral sockets)", self.upstreams.len());
-        Ok(())
+    pub fn new(dot_manager: Arc<super::dot::DotManager>) -> Self {
+        Self { dot_manager, udp_pool: SocketPool::new() }
     }
 
     pub async fn forward(
@@ -98,17 +99,25 @@ impl DnsForwarder {
         let socket = self.udp_pool.acquire().await
             .map_err(ForwardError::Io)?;
 
-        let result = timeout(timeout_duration, async {
+        // UDP gets half the budget: with all of it, the TCP retry below never
+        // had time to run within the caller's deadline.
+        let result = timeout(timeout_duration / 2, async {
             socket.send_to(query_bytes, remote).await?;
             let mut buf = vec![0u8; MAX_DNS_SIZE];
-            let (len, _) = socket.recv_from(&mut buf).await?;
-            buf.truncate(len);
-            Ok::<_, std::io::Error>(buf)
+            loop {
+                let (len, from) = socket.recv_from(&mut buf).await?;
+                // Ignore anything that is not this query's answer (a late or
+                // spoofed datagram) and keep waiting for the real one.
+                if from == remote && len >= 2 && buf[..2] == query_bytes[..2] {
+                    buf.truncate(len);
+                    return Ok::<_, std::io::Error>(buf);
+                }
+            }
         }).await;
 
-        // Return the socket to the pool before any TCP fallback so it can be
-        // reused by other in-flight queries.
-        self.udp_pool.release(socket);
+        if matches!(result, Ok(Ok(_))) {
+            self.udp_pool.release(socket);
+        }
 
         match result {
             Ok(Ok(response_bytes)) => {
@@ -409,13 +418,45 @@ mod tests {
 
         let forwarder = DnsForwarder {
             dot_manager: Arc::new(crate::dns::dot::DotManager::new()),
-            upstreams: vec![],
             udp_pool: SocketPool::new(),
         };
         let result = forwarder.forward_tcp(&query_bytes, addr, Duration::from_secs(5)).await;
         server.await.unwrap();
         let msg = result.expect("echoed response must parse");
         assert_eq!(msg.metadata.id, 0x1234, "response ID must survive the round-trip");
+    }
+
+    // ── A late or foreign datagram must not be taken for the answer ──────
+    #[tokio::test]
+    async fn test_late_answer_does_not_reach_the_next_query() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                let q = HickoryMessage::from_vec(&buf[..n]).unwrap();
+                let mut r = HickoryMessage::response(q.metadata.id ^ 1, OpCode::Query);
+                r.add_query(q.queries[0].clone());
+                // First a datagram with the wrong ID, then the real answer.
+                server.send_to(&r.to_vec().unwrap(), from).await.unwrap();
+                r.metadata.id = q.metadata.id;
+                server.send_to(&r.to_vec().unwrap(), from).await.unwrap();
+            }
+        });
+        let fwd = DnsForwarder::new(Arc::new(crate::dns::dot::DotManager::new()));
+        let up = DnsUpstream::Plain { address: addr.ip(), port: addr.port() };
+        for i in 0..5 {
+            let q = make_query(&format!("q{i}.example.com."), RecordType::A);
+            let r = fwd.forward(&q, &up, Duration::from_secs(2)).await.unwrap();
+            assert_eq!(r.metadata.id, q.metadata.id);
+        }
+        assert_eq!(fwd.udp_pool.idle.lock().len(), 1, "answered sockets are reused");
+
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let up = DnsUpstream::Plain { address: silent.ip(), port: silent.port() };
+        let _ = fwd.forward(&make_query("x.", RecordType::A), &up, Duration::from_millis(100)).await;
+        assert_eq!(fwd.udp_pool.idle.lock().len(), 0, "an unanswered socket is dropped");
     }
 }
 

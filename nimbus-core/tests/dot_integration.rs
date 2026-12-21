@@ -51,7 +51,9 @@ fn make_client_config(ca_der: &[u8]) -> rustls::ClientConfig {
     root_store
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .unwrap();
-    rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(root_store)
         .with_no_client_auth()
 }
@@ -124,7 +126,9 @@ async fn run_fake_dot_server_counted(mode: Mode) -> (u16, Vec<u8>, Arc<std::sync
     let (cert_der, key_der) = make_self_signed_cert();
     let ca_for_client = cert_der.clone();
 
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![rustls::pki_types::CertificateDer::from(cert_der)],

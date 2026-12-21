@@ -246,7 +246,12 @@ async fn process_udp_query(
     }
     let id = query.metadata.id;
     // Client's advertised EDNS payload size (RFC 6891): 512 if no EDNS.
-    let client_max_payload = query.edns.as_ref().map(|e| e.max_payload()).unwrap_or(512) as usize;
+    // Capped: a client may claim up to 65535, but a datagram that large is
+    // either refused by the kernel or lost in fragments. TC sends it to TCP.
+    let client_max_payload = query.edns.as_ref()
+        .map(|e| e.max_payload())
+        .unwrap_or(512)
+        .min(MAX_DNS_SIZE as u16) as usize;
 
     let result = router.route(query, src).await;
 

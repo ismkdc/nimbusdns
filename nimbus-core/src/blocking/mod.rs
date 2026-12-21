@@ -47,7 +47,17 @@ pub struct WildcardMatcher {
 impl WildcardMatcher {
     /// Add a `*.suffix` or `*suffix` pattern (e.g. `*.example.com`, `*example.com`).
     /// The suffix itself also matches (apex), matching the previous regex behavior.
-    pub fn insert(&self, pattern: &str) {
+    /// Returns whether it was new.
+    pub fn insert(&self, pattern: &str) -> bool {
+        self.suffixes.insert(Self::reversed(pattern))
+    }
+
+    /// Remove a pattern added with `insert`. Returns whether it was present.
+    pub fn remove(&self, pattern: &str) -> bool {
+        self.suffixes.remove(&Self::reversed(pattern)).is_some()
+    }
+
+    fn reversed(pattern: &str) -> String {
         let trimmed = pattern.trim();
         let suffix = trimmed
             .strip_prefix("*.")
@@ -58,7 +68,7 @@ impl WildcardMatcher {
             .map(|label| label.to_lowercase())
             .collect();
         labels.reverse();
-        self.suffixes.insert(labels.join("."));
+        labels.join(".")
     }
 
     /// Check whether `domain` (already lowercased) matches any stored wildcard.
@@ -265,7 +275,7 @@ impl BlockingLists {
     }
 
     pub fn remove_allow_domain(&mut self, domain: &str) {
-        self.allowlist_exact.remove(domain.trim());
+        self.allowlist_exact.remove(&domain.trim().to_lowercase());
     }
 
     pub fn add_deny_domain(&mut self, domain: &str) {
@@ -276,20 +286,23 @@ impl BlockingLists {
     }
 
     pub fn remove_deny_domain(&mut self, domain: &str) {
-        if self.denylist_exact.remove(domain.trim()).is_some() {
+        if self.denylist_exact.remove(&domain.trim().to_lowercase()).is_some() {
             self.total_blocked = self.total_blocked.saturating_sub(1);
         }
     }
 
     pub fn add_gravity_domain(&mut self, domain: &str) {
         let d = domain.trim().to_lowercase();
-        if self.gravity_exact.insert(d) {
+        let added = if d.starts_with('*') { self.wildcard_deny.insert(&d) } else { self.gravity_exact.insert(d) };
+        if added {
             self.total_blocked += 1;
         }
     }
 
     pub fn remove_gravity_domain(&mut self, domain: &str) {
-        if self.gravity_exact.remove(domain.trim()).is_some() {
+        let d = domain.trim().to_lowercase();
+        let removed = if d.starts_with('*') { self.wildcard_deny.remove(&d) } else { self.gravity_exact.remove(&d).is_some() };
+        if removed {
             self.total_blocked = self.total_blocked.saturating_sub(1);
         }
     }
@@ -610,5 +623,22 @@ mod tests {
         engine.reload(&db).unwrap();
         assert!(engine.is_blocked("after.example.com"), "reload must pick up new domains");
         assert!(engine.is_blocked("before.example.com"), "existing domains must survive reload");
+    }
+
+    // ── Single-domain changes ignore case and understand wildcards ───────
+    #[test]
+    fn test_delta_updates_case_and_wildcards() {
+        let gravity = GravityDb::open(std::path::Path::new(":memory:"), 1000).unwrap();
+        let mut lists = BlockingLists::load(&gravity).unwrap();
+        lists.add_deny_domain("Ads.Example.com");
+        assert!(lists.check_blocked("ads.example.com.").is_blocked());
+        lists.remove_deny_domain("Ads.Example.com");
+        assert!(!lists.check_blocked("ads.example.com.").is_blocked());
+
+        lists.add_gravity_domain("*.Tracker.net");
+        assert!(lists.check_blocked("a.b.tracker.net").is_blocked());
+        lists.remove_gravity_domain("*.tracker.NET");
+        assert!(!lists.check_blocked("a.b.tracker.net").is_blocked());
+        assert_eq!(lists.total_blocked(), 0);
     }
 }
