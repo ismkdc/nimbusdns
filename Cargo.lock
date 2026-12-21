@@ -1322,7 +1322,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "toml",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -1340,8 +1339,8 @@ dependencies = [
  "nimbus-core",
  "nimbus-web",
  "parking_lot",
+ "serde_json",
  "tokio",
- "toml",
  "tracing",
 ]
 

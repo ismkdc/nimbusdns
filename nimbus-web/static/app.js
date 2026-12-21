@@ -1311,7 +1311,7 @@ const app = {
           <div class="err" id="lg-err">${esc(message)}</div>
           <button class="btn btn-primary" type="submit" id="lg-btn" data-busy="Signing in…">Sign in</button>
         </form></div>
-        <div class="auth-foot">Forgot the password? Remove <span class="mono">password-hash</span> from nimbus.toml and restart.</div>
+        <div class="auth-foot">Forgot the password? Remove <span class="mono">password-hash</span> from nimbus.json and restart.</div>
       </div></div>`;
     $('#login').addEventListener('submit', async e => {
       e.preventDefault();

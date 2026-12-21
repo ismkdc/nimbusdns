@@ -52,7 +52,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: config::Config, database: database::Database) -> Self {
         Self {
-            config_path: std::path::PathBuf::from("/etc/nimbusdns/nimbus.toml"),
+            config_path: std::path::PathBuf::from("/etc/nimbusdns/nimbus.json"),
             config: parking_lot::RwLock::new(config),
             database,
             over_time: over_time::OverTime::new(),

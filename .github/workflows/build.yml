@@ -74,9 +74,9 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/nimbusdns dist/
-          cp nimbus.toml dist/
+          cp nimbus.json dist/
           cd dist
-          tar czf ../nimbusdns-${{ matrix.suffix }}.tar.gz nimbusdns nimbus.toml
+          tar czf ../nimbusdns-${{ matrix.suffix }}.tar.gz nimbusdns nimbus.json
 
 
 

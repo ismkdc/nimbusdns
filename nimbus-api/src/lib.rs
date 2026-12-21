@@ -1058,18 +1058,9 @@ fn strip_secrets_from_config(json: &mut serde_json::Value) {
         }
 }
 
-/// Serialize the full Config to TOML and write to the config file.
+/// Persist the full config to its file.
 fn write_config_file(config: &nimbus_core::config::Config, path: &std::path::Path) -> Result<(), String> {
-    let toml_str = toml::to_string_pretty(config).map_err(|e| format!("TOML serialize: {}", e))?;
-    // Replace the file in one step: a crash halfway through a plain write
-    // leaves a truncated config, and the server then refuses to start. When
-    // the file itself is a Docker bind mount it can't be replaced; write in place.
-    let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, &toml_str).and_then(|()| std::fs::rename(&tmp, path)).is_ok() {
-        return Ok(());
-    }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, toml_str).map_err(|e| format!("Write {}: {}", path.display(), e))
+    config.save(path).map_err(|e| e.to_string())
 }
 
 // =============================================================================

@@ -16,7 +16,7 @@ use nimbus_core::*;
 #[derive(Parser, Debug)]
 #[command(name = "nimbusdns", version, about)]
 struct Args {
-    #[arg(short = 'c', long, default_value = "/etc/nimbusdns/nimbus.toml")]
+    #[arg(short = 'c', long, default_value = "/etc/nimbusdns/nimbus.json")]
     config: std::path::PathBuf,
     #[arg(short = 'f', long)]
     foreground: bool,
@@ -28,11 +28,15 @@ struct Args {
 
 // -- Sync entry point: fork first, then enter async runtime --------------
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
 
     // Read configuration FIRST so we can honor files.log_file for logging
     // (a daemonized process with stdout=/dev/null would otherwise lose logs).
-    let cfg = match config::Config::load(&args.config) {
+    let loaded = config::Config::locate(&args.config).and_then(|(path, note)| {
+        args.config = path;
+        Ok((config::Config::load(&args.config)?, note))
+    });
+    let (cfg, config_note) = match loaded {
         Ok(c) => c,
         Err(e) => {
             // Fall back to console logging so the error is still visible
@@ -48,10 +52,13 @@ fn main() -> anyhow::Result<()> {
         logging::init_with_file(cfg.files.log_file.as_deref())?;
     }
     info!("########## NimbusDNS started on {}! ##########", hostname());
+    if let Some(note) = config_note {
+        warn!("{}", note);
+    }
     info!("Parsed config file {} successfully", args.config.display());
 
     if args.dump_config {
-        println!("{}", toml::to_string_pretty(&cfg)?);
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());
     }
     if args.test_config {

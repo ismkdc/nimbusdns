@@ -1,0 +1,26 @@
+[dns]
+bind = "0.0.0.0:53"
+blocking-mode = "NXDOMAIN"
+cache-size = 10000
+
+[[dns.upstreams]]
+
+[dns.upstreams.Tls]
+address = "8.8.8.8"
+port = 853
+hostname = "dns.google"
+
+[[dns.upstreams]]
+
+[dns.upstreams.Plain]
+address = "1.1.1.1"
+port = 53
+
+[dhcp]
+enabled = true
+pool-start = "192.168.10.4"
+pool-end = "192.168.10.254"
+
+[webserver]
+ports = ["8181o"]
+password-hash = "$argon2id$test"

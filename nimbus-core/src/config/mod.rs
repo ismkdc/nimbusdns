@@ -2,13 +2,14 @@
 // Configuration System
 // =============================================================================
 // Supports:
-//   - /etc/nimbusdns/nimbus.toml (primary config file)
+//   - /etc/nimbusdns/nimbus.json (primary config file)
+//   - /etc/nimbusdns/nimbus.toml (before 0.7.1; converted on first start)
 //   - Environment variables (NIMBUS_*) override
 //   - CLI arguments
 //   - Legacy /etc/nimbusdns/nimbus.conf (import on first run)
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,15 +23,25 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("Failed to write config file {path}: {source}")]
+    FileWrite {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Failed to parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
+    Json(#[from] serde_json::Error),
+    #[error("Failed to parse config file: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("Failed to write config file: {0}")]
+    TomlWrite(#[from] toml::ser::Error),
     #[error("Environment variable error: {0}")]
     Env(#[from] std::env::VarError),
     #[error("Validation error: {0}")]
     Validation(String),
 }
 
-/// Top-level configuration (mirrors nimbus.toml structure)
+/// Top-level configuration (mirrors nimbus.json structure)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[derive(Default)]
@@ -648,16 +659,22 @@ fn default_setup_vars() -> Option<PathBuf> {
 // =============================================================================
 const ENV_PREFIX: &str = "NIMBUS_";
 
+fn is_toml(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "toml")
+}
+
+/// Whether `file` itself is a mount (e.g. `-v nimbus.toml:/etc/…/nimbus.toml`).
+fn is_mount_point(file: &Path) -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| {
+        mounts.lines().any(|l| l.split(' ').nth(4).is_some_and(|m| Path::new(m) == file))
+    })
+}
+
 /// Load config from file and apply environment variable overrides
 impl Config {
-    pub fn load(path: &std::path::Path) -> Result<Self, ConfigError> {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let mut config: Config = if path.exists() {
-            let contents = std::fs::read_to_string(path)
-                .map_err(|e| ConfigError::FileRead {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?;
-            toml::from_str(&contents)?
+            Self::read(path)?
         } else {
             Config::default()
         };
@@ -665,6 +682,55 @@ impl Config {
         config.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
+    }
+
+    fn read(path: &Path) -> Result<Self, ConfigError> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|source| ConfigError::FileRead { path: path.to_path_buf(), source })?;
+        Ok(if is_toml(path) { toml::from_str(&contents)? } else { serde_json::from_str(&contents)? })
+    }
+
+    /// Write the config to `path`, as JSON unless the file is a `.toml`.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let text = if is_toml(path) {
+            toml::to_string_pretty(self)?
+        } else {
+            serde_json::to_string_pretty(self)? + "\n"
+        };
+        // Replace the file in one step: a crash halfway through a plain write
+        // leaves a truncated config, and the server then refuses to start.
+        // When the file itself is a Docker bind mount it can't be replaced;
+        // write in place.
+        let tmp = path.with_added_extension("tmp");
+        if std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path)).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, text).map_err(|source| ConfigError::FileWrite { path: path.to_path_buf(), source })
+    }
+
+    /// The config file to use when `path` was asked for. Versions before
+    /// 0.7.1 kept it in TOML: when only that file exists it is converted to JSON
+    /// and renamed to `nimbus.toml.old`.
+    pub fn locate(path: &Path) -> Result<(PathBuf, Option<String>), ConfigError> {
+        let legacy = path.with_extension("toml");
+        if path.exists() || is_toml(path) || !legacy.exists() {
+            return Ok((path.to_path_buf(), None));
+        }
+        if is_mount_point(&legacy) {
+            // Only this one file outlives the container. A JSON file next to
+            // it would be lost, with every later change, on the next upgrade.
+            let note = format!(
+                "{} is mounted on its own, so it stays in TOML. Mount the directory {} instead to have it converted to JSON",
+                legacy.display(), legacy.parent().unwrap_or(Path::new("/")).display(),
+            );
+            return Ok((legacy, Some(note)));
+        }
+        Self::read(&legacy)?.save(path)?;
+        let old = legacy.with_added_extension("old");
+        std::fs::rename(&legacy, &old).map_err(|source| ConfigError::FileWrite { path: old.clone(), source })?;
+        let note = format!("Converted {} to {} (old file kept as {})", legacy.display(), path.display(), old.display());
+        Ok((path.to_path_buf(), Some(note)))
     }
 
     /// Override config values from NIMBUS_* environment variables
@@ -1075,5 +1141,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ws.http_port(), 8080);
+    }
+
+    // -- Config file formats ------------------------------------------------
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nimbus-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_toml_config_is_converted_once() {
+        let dir = temp_dir("convert");
+        let (json, toml) = (dir.join("nimbus.json"), dir.join("nimbus.toml"));
+        std::fs::write(&toml, include_str!("../../tests/data/nimbus-0.7.toml")).unwrap();
+
+        let (path, note) = Config::locate(&json).unwrap();
+        assert_eq!(path, json);
+        assert!(note.unwrap().contains("Converted"));
+        assert!(!toml.exists() && dir.join("nimbus.toml.old").exists());
+
+        let cfg = Config::load(&json).unwrap();
+        assert_eq!(cfg.dns.upstreams.len(), 2);
+        assert_eq!(cfg.dns.blocking_mode, BlockingMode::Nxdomain);
+        assert_eq!(cfg.dhcp.pool_start, Some("192.168.10.4".parse().unwrap()));
+        assert_eq!(cfg.webserver.password_hash.as_deref(), Some("$argon2id$test"));
+
+        // From now on the JSON file is used, whatever else lies around.
+        std::fs::write(&toml, "broken").unwrap();
+        assert_eq!(Config::locate(&json).unwrap(), (json.clone(), None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_save_and_load_both_formats() {
+        let dir = temp_dir("formats");
+        let mut cfg = Config::default();
+        cfg.dns.cache_size = 1234;
+        for name in ["nimbus.json", "nimbus.toml"] {
+            let path = dir.join(name);
+            cfg.save(&path).unwrap();
+            assert_eq!(Config::load(&path).unwrap().dns.cache_size, 1234, "{name}");
+        }
+        assert!(std::fs::read_to_string(dir.join("nimbus.json")).unwrap().starts_with("{"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary files left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_shipped_example_is_valid() {
+        let cfg: Config = serde_json::from_str(include_str!("../../../nimbus.json")).unwrap();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_missing_files_mean_defaults() {
+        let path = temp_dir("missing").join("nimbus.json");
+        assert_eq!(Config::locate(&path).unwrap(), (path.clone(), None));
+        assert_eq!(Config::load(&path).unwrap().dns.cache_size, default_cache_size());
     }
 }
