@@ -9,7 +9,7 @@ Encrypted upstreams · ad blocking · DHCP · web panel
 [![Build](https://img.shields.io/github/actions/workflow/status/ismkdc/nimbusdns/build.yml?branch=main&label=build)](https://github.com/ismkdc/nimbusdns/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/ismkdc/nimbusdns)](https://github.com/ismkdc/nimbusdns/releases/latest)
 [![Docker pulls](https://img.shields.io/docker/pulls/ismkdc/nimbusdns)](https://hub.docker.com/r/ismkdc/nimbusdns)
-[![License](https://img.shields.io/github/license/ismkdc/nimbusdns)](LICENSE)
+[![License](https://img.shields.io/github/license/ismkdc/nimbusdns)](https://github.com/ismkdc/nimbusdns/blob/main/LICENSE)
 
 ![Overview](https://raw.githubusercontent.com/ismkdc/nimbusdns/main/docs/screenshots/overview.jpg)
 
@@ -207,4 +207,4 @@ Bug reports and pull requests are welcome.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/ismkdc/nimbusdns/blob/main/LICENSE)
