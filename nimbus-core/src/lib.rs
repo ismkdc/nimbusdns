@@ -43,6 +43,8 @@ pub struct AppState {
     pub dhcp_config: Option<Arc<parking_lot::RwLock<config::DhcpConfig>>>,
     /// Blocking engine (None until initialized in main)
     pub blocking: Option<Arc<blocking::BlockingEngine>>,
+    /// DNS cache, set once the DNS subsystem has started
+    pub dns_cache: std::sync::OnceLock<Arc<dns::cache::DnsCache>>,
     /// OUI vendor database (MAC → manufacturer lookup)
     pub oui: Arc<oui::OuiDb>,
     /// Is the daemon running?
@@ -60,6 +62,7 @@ impl AppState {
             dhcp_server: None,
             dhcp_config: None,
             blocking: None,
+            dns_cache: std::sync::OnceLock::new(),
             oui: Arc::new(oui::OuiDb::new()),
             running: AtomicBool::new(true),
         }
@@ -76,6 +79,7 @@ impl AppState {
             dhcp_server: None,
             dhcp_config: None,
             blocking: None,
+            dns_cache: std::sync::OnceLock::new(),
             oui: Arc::new(oui::OuiDb::new()),
             running: AtomicBool::new(true),
         }

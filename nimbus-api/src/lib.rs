@@ -882,7 +882,7 @@ async fn get_health(State(state): State<Arc<InternalState>>) -> (StatusCode, Jso
         status: status.to_string(),
         database: db_ok,
         upstreams: state.app_state.config.read().dns.upstreams.len() as u64,
-        cache_entries: 0,
+        cache_entries: state.app_state.dns_cache.get().map_or(0, |c| c.len()),
     })
 }
 

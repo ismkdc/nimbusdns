@@ -2,7 +2,7 @@
 // DNS Forwarder with native DNS-over-TLS (DoT)
 // =============================================================================
 
-mod cache;
+pub mod cache;
 mod dot;
 mod forwarder;
 mod listener;
@@ -53,6 +53,7 @@ pub async fn start(
 
     // Initialize DNS cache (after releasing config lock)
     let cache = Arc::new(DnsCache::new(cache_entries));
+    let _ = state.dns_cache.set(cache.clone());
 
     // Initialize query router
     let router = Arc::new(QueryRouter::new(
