@@ -240,6 +240,16 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DatabaseError> {
         info!("Applied migration v4 (drop queries UNIQUE constraint)");
     }
 
+    // Migration 5: the panel counts queries by status and lists the newest of
+    // one status; without this index every count reads the whole table.
+    if current_version < 5 {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_queries_status ON queries(dbl_status, timestamp);"
+        )?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])?;
+        info!("Applied migration v5 (status index)");
+    }
+
     Ok(())
 }
 
@@ -267,7 +277,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "migrations must reach the current schema version");
+        assert_eq!(version, 5, "migrations must reach the current schema version");
 
         for table in ["queries", "sessions", "message"] {
             let count: i64 = conn
@@ -280,11 +290,23 @@ mod tests {
             assert_eq!(count, 1, "table {table} must exist after migrations");
         }
 
+        // The panel's queries must use the index meant for them.
+        for (sql, index) in [
+            ("SELECT COUNT(*) FROM queries WHERE dbl_status = 1", "idx_queries_status"),
+            ("SELECT dbl_domain FROM queries WHERE dbl_status = 1 ORDER BY timestamp DESC LIMIT 5", "idx_queries_status"),
+            ("SELECT dbl_domain, COUNT(*) FROM queries WHERE timestamp >= 1 GROUP BY +dbl_domain", "idx_queries_timestamp"),
+        ] {
+            let plan: String = conn
+                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+                .unwrap();
+            assert!(plan.contains(index), "{sql}: {plan}");
+        }
+
         // Idempotent: a second run must not error or bump the version
         run_migrations(&conn).unwrap();
         let version: i32 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
     }
 }

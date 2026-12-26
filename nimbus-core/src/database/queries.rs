@@ -308,14 +308,15 @@ impl QueryDb {
 
     /// Get top N domains by query count within the last 24 hours.
     /// The time filter keeps the query bounded (uses idx_queries_timestamp)
-    /// instead of scanning the entire table on every dashboard load.
+    /// instead of scanning the entire table on every dashboard load. The `+`
+    /// keeps SQLite from walking the whole domain index to group instead.
     pub fn get_top_domains(&self, limit: usize) -> Result<Vec<CountedItem>, DatabaseError> {
         let cutoff = crate::unix_now() - 86400;
         self.conn.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dbl_domain, COUNT(*) as cnt FROM queries \
                  WHERE dbl_domain IS NOT NULL AND dbl_domain != '' AND timestamp >= ?1 \
-                 GROUP BY dbl_domain ORDER BY cnt DESC LIMIT ?2"
+                 GROUP BY +dbl_domain ORDER BY cnt DESC LIMIT ?2"
             )?;
             let rows = stmt.query_map(rusqlite::params![cutoff, limit as i64], |row| {
                 Ok(CountedItem {
@@ -338,7 +339,7 @@ impl QueryDb {
             let mut stmt = conn.prepare(
                 "SELECT dbl_client, COUNT(*) as cnt FROM queries \
                  WHERE dbl_client IS NOT NULL AND dbl_client != '' AND timestamp >= ?1 \
-                 GROUP BY dbl_client ORDER BY cnt DESC LIMIT ?2"
+                 GROUP BY +dbl_client ORDER BY cnt DESC LIMIT ?2"
             )?;
             let rows = stmt.query_map(rusqlite::params![cutoff, limit as i64], |row| {
                 Ok(CountedItem {
