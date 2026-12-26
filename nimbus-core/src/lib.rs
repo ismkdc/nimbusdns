@@ -20,6 +20,13 @@ pub mod oui;
 pub mod over_time;
 pub mod update;
 
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -119,10 +126,9 @@ impl Default for DnsHandle {
 
 /// Get the system hostname
 pub fn hostname() -> String {
-    // Use fully qualified path to avoid name conflict with this function
-    fn inner() -> Result<String, Box<dyn std::error::Error>> {
-        let h = ::hostname::get()?;
-        Ok(h.to_string_lossy().to_string())
-    }
-    inner().unwrap_or_else(|_| "unknown".to_string())
+    #[cfg(unix)]
+    let name = nix::unistd::gethostname().ok();
+    #[cfg(not(unix))]
+    let name = std::env::var_os("COMPUTERNAME");
+    name.map_or_else(|| "unknown".to_string(), |n| n.to_string_lossy().into_owned())
 }

@@ -125,7 +125,7 @@ impl QueryDb {
 
     /// Delete queries older than max_age_secs, returns count of deleted rows
     pub fn delete_old_queries(&self, max_age_secs: i64) -> Result<i64, DatabaseError> {
-        let cutoff = chrono::Utc::now().timestamp() - max_age_secs;
+        let cutoff = crate::unix_now() - max_age_secs;
 
         self.conn.with_conn(|conn| {
             let count = conn.execute(
@@ -193,11 +193,8 @@ impl QueryDb {
 
     /// Get total number of queries today
     pub fn todays_queries(&self) -> Result<i64, DatabaseError> {
-        let today = chrono::Utc::now().date_naive();
-        let start_of_day = today.and_hms_opt(0, 0, 0)
-            .ok_or_else(|| DatabaseError::Migration("Invalid midnight timestamp".into()))?
-            .and_utc()
-            .timestamp();
+        let now = crate::unix_now();
+        let start_of_day = now - now.rem_euclid(86_400); // midnight UTC
 
         self.conn.with_conn(|conn| {
             let count: i64 = conn.query_row(
@@ -227,7 +224,7 @@ impl QueryDb {
     /// Create a new session and return the SID
     pub fn create_session(&self, sid: &str, expires_at: i64, client_ip: Option<&str>,
                           user_agent: Option<&str>) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO sessions (sid, created_at, expires_at, last_used_at, client_ip, user_agent)
@@ -271,7 +268,7 @@ impl QueryDb {
 
     /// Update last_used_at for a session
     pub fn touch_session(&self, sid: &str) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             conn.execute(
                 "UPDATE sessions SET last_used_at = ?1 WHERE sid = ?2",
@@ -283,7 +280,7 @@ impl QueryDb {
 
     /// Delete all expired sessions, returns count of deleted rows
     pub fn cleanup_expired_sessions(&self) -> Result<i64, DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             let count = conn.execute(
                 "DELETE FROM sessions WHERE expires_at < ?1",
@@ -295,7 +292,7 @@ impl QueryDb {
 
     /// Extend a session's expiry (for "remember me" / sliding expiry)
     pub fn refresh_session(&self, sid: &str, expires_at: i64) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             conn.execute(
                 "UPDATE sessions SET expires_at = ?1, last_used_at = ?2 WHERE sid = ?3",
@@ -313,7 +310,7 @@ impl QueryDb {
     /// The time filter keeps the query bounded (uses idx_queries_timestamp)
     /// instead of scanning the entire table on every dashboard load.
     pub fn get_top_domains(&self, limit: usize) -> Result<Vec<CountedItem>, DatabaseError> {
-        let cutoff = chrono::Utc::now().timestamp() - 86400;
+        let cutoff = crate::unix_now() - 86400;
         self.conn.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dbl_domain, COUNT(*) as cnt FROM queries \
@@ -336,7 +333,7 @@ impl QueryDb {
 
     /// Get top N clients by query count within the last 24 hours.
     pub fn get_top_clients(&self, limit: usize) -> Result<Vec<CountedItem>, DatabaseError> {
-        let cutoff = chrono::Utc::now().timestamp() - 86400;
+        let cutoff = crate::unix_now() - 86400;
         self.conn.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dbl_client, COUNT(*) as cnt FROM queries \
@@ -359,7 +356,7 @@ impl QueryDb {
 
     /// Get top N upstreams by query count within the last 24 hours.
     pub fn get_top_upstreams(&self, limit: usize) -> Result<Vec<CountedItem>, DatabaseError> {
-        let cutoff = chrono::Utc::now().timestamp() - 86400;
+        let cutoff = crate::unix_now() - 86400;
         self.conn.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dbl_forward, COUNT(*) as cnt FROM queries \
@@ -548,7 +545,7 @@ impl QueryDb {
 
     /// Get 24-hour query history in 10-minute buckets.
     pub fn get_query_history(&self) -> Result<Vec<HistorySlot>, DatabaseError> {
-        let cutoff = chrono::Utc::now().timestamp() - 86400; // 24 hours ago
+        let cutoff = crate::unix_now() - 86400; // 24 hours ago
         self.conn.with_conn(|conn| {
             // Aggregate into 10-minute buckets (600 seconds)
             let mut stmt = conn.prepare(
@@ -771,7 +768,7 @@ mod tests {
     #[test]
     fn test_get_top_domains_only_recent() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // Recent queries (within 24h)
         db.store_query(stored(now, "hot.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now, "hot.com", "10.0.0.2")).unwrap();
@@ -790,7 +787,7 @@ mod tests {
     #[test]
     fn test_get_top_clients_only_recent() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "a.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now, "b.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now - 40 * 3600, "old.com", "10.0.0.9")).unwrap();
@@ -815,7 +812,7 @@ mod tests {
     #[test]
     fn test_get_queries_domain_filter() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "example.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now - 60, "tracker.net", "10.0.0.2")).unwrap();
         db.store_query(stored(now - 120, "example.org", "10.0.0.3")).unwrap();
@@ -833,7 +830,7 @@ mod tests {
     #[test]
     fn test_get_queries_status_filter() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         let mut blocked = stored(now, "blocked.com", "10.0.0.1");
         blocked.status = QueryStatus::Blocked;
         db.store_query(stored(now, "ok.com", "10.0.0.2")).unwrap();
@@ -848,7 +845,7 @@ mod tests {
     #[test]
     fn test_get_queries_pagination() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         for i in 0..4 {
             db.store_query(stored(now - i * 10, &format!("d{i}.com"), "10.0.0.1")).unwrap();
         }
@@ -862,7 +859,7 @@ mod tests {
     #[test]
     fn test_get_query_type_distribution_and_recent_blocked() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         let mut q1 = stored(now, "a.com", "10.0.0.1");
         q1.query_type = 1;
         let mut q2 = stored(now - 10, "b.com", "10.0.0.2");
@@ -884,7 +881,7 @@ mod tests {
     #[test]
     fn test_delete_old_queries() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "recent.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now - 100_000, "old.com", "10.0.0.2")).unwrap();
 
@@ -896,7 +893,7 @@ mod tests {
     #[test]
     fn test_todays_queries() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "today.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now - 864_000, "old.com", "10.0.0.2")).unwrap();
         assert_eq!(db.todays_queries().unwrap(), 1);
@@ -905,7 +902,7 @@ mod tests {
     #[test]
     fn test_suggestions() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "news.example.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now, "news.example.com", "10.0.0.2")).unwrap();
         db.store_query(stored(now, "other.org", "10.0.0.1")).unwrap();
@@ -920,7 +917,7 @@ mod tests {
     #[test]
     fn test_get_query_history_buckets() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.store_query(stored(now, "a.com", "10.0.0.1")).unwrap();
         db.store_query(stored(now - 60, "b.com", "10.0.0.1")).unwrap();
         let history = db.get_query_history().unwrap();
@@ -934,7 +931,7 @@ mod tests {
     #[test]
     fn test_sessions_crud_and_expiry() {
         let db = test_db();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         db.create_session("sid1", now + 3600, Some("10.0.0.1"), Some("agent")).unwrap();
         db.create_session("sid2", now - 10, None, None).unwrap(); // already expired
 

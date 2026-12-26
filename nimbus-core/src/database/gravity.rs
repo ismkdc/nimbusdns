@@ -335,7 +335,7 @@ impl GravityDb {
 
     /// Add a domain to the domainlist
     pub fn add_domainlist(&self, dtype: i32, domain: &str, comment: Option<&str>) -> Result<i32, DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO domainlist (type, domain, enabled, date_added, date_modified, comment) \
@@ -362,7 +362,7 @@ impl GravityDb {
 
     /// Update a domainlist entry
     pub fn update_domainlist(&self, id: i32, domain: Option<&str>, enabled: Option<bool>, comment: Option<&str>) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             let mut sets = Vec::new();
             let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -402,7 +402,7 @@ impl GravityDb {
 
     /// Create a new group
     pub fn create_group(&self, name: &str, description: Option<&str>) -> Result<i32, DatabaseError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         self.conn.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO group_table (name, description, enabled, date_added, date_modified) \

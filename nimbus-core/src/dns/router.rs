@@ -116,7 +116,7 @@ impl QueryRouter {
             settings,
             lists: self.blocking.read(),
             now: Instant::now(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: crate::unix_now(),
             counts: Counts::default(),
         }
     }
@@ -142,7 +142,7 @@ impl QueryRouter {
                 QueryStatus::Servfail
             }
         };
-        let timestamp = chrono::Utc::now().timestamp();
+        let timestamp = crate::unix_now();
         let mut counts = Counts::default();
         counts.add(status);
         self.state.over_time.record(timestamp, &counts);

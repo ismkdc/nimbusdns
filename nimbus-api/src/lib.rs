@@ -198,7 +198,7 @@ pub async fn serve(
                         tracing::warn!("Session cleanup error: {}", e);
                     }
                     // Clean expired sessions from the in-memory cache too
-                    cleanup_state.session_cache.remove_expired(chrono::Utc::now().timestamp());
+                    cleanup_state.session_cache.remove_expired(nimbus_core::unix_now());
                     // Delete old queries based on retention config (only if logging is enabled).
                     // Extract values out of the !Send read guard before the `.await` below.
                     let (query_log, retention) = {
@@ -247,7 +247,7 @@ struct InternalState {
 fn api_ok<T: Serialize>(data: T) -> (StatusCode, Json<serde_json::Value>) {
     let response = serde_json::json!({
         "data": data,
-        "timestamp": chrono::Utc::now().timestamp(),
+        "timestamp": nimbus_core::unix_now(),
     });
     (StatusCode::OK, Json(response))
 }

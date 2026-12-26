@@ -97,7 +97,7 @@ async fn check_once() -> anyhow::Result<UpdateStatus> {
         update_available: is_newer(&latest, CURRENT_VERSION),
         latest,
         url: release.html_url,
-        checked_at: chrono::Utc::now().timestamp(),
+        checked_at: crate::unix_now(),
     })
 }
 

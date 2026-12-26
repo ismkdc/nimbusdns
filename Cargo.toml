@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 license = "MIT"
 authors = ["NimbusDNS contributors"]
@@ -16,7 +16,6 @@ authors = ["NimbusDNS contributors"]
 [workspace.dependencies]
 # -- Async runtime ------------------------------------------------------
 tokio = { version = "1.54.1", features = ["full"] }
-futures-util = "0.3.34"
 rand = "0.10.5"
 foldhash = "0.2.0"
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
@@ -32,7 +31,7 @@ rustls-native-certs = "0.8.5"
 # -- HTTP / Web ---------------------------------------------------------
 axum = "0.8.9"
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["cors", "trace", "compression-gzip"] }
+tower-http = { version = "0.7.1", features = ["cors"] }
 
 # -- Serialization ------------------------------------------------------
 serde = { version = "1.0.229", features = ["derive"] }
@@ -50,22 +49,17 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter", "ti
 clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # -- System -------------------------------------------------------------
-nix = { version = "0.32", features = ["fs", "signal", "net", "socket", "uio", "poll"] }
-signal-hook = "0.4.6"
-signal-hook-tokio = { version = "0.4.0", features = ["futures-v0_3"] }
+nix = { version = "0.32", features = ["fs", "signal", "net", "socket", "uio", "poll", "hostname"] }
 libc = "0.2.191"
 
 # -- Error handling -----------------------------------------------------
 thiserror = "2.0.21"
 anyhow = "1.0.105"
-# -- Time ---------------------------------------------------------------
-chrono = { version = "0.4.45", features = ["serde"] }
 
 # -- Cryptography / Auth ------------------------------------------------
 sha2 = "0.11.3"
 argon2 = { version = "0.6.0", features = ["getrandom"] }
 password-hash = "0.6.1"
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # -- Data structures ----------------------------------------------------
 dashmap = "6.2.1"
@@ -79,7 +73,6 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["rustls"] }
 
 # -- Utilities ----------------------------------------------------------
-hostname = "0.4.2"
 
 # -- Networking ---------------------------------------------------------
 socket2 = { version = "0.6.5", features = ["all"] }

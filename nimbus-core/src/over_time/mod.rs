@@ -117,7 +117,7 @@ impl OverTime {
 
     /// Get history slots for the last N intervals (default 24 hours = 144 slots)
     pub fn get_history(&self) -> Vec<TimeSlot> {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         let current_slot = Self::slot_timestamp(now);
         let current_idx = Self::slot_index(now);
 
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn test_record_and_retrieve() {
         let ot = OverTime::new();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         ot.record(now, &counts(&[QueryStatus::Forwarded, QueryStatus::Blocked]));
         ot.record(now, &counts(&[QueryStatus::Cached, QueryStatus::Servfail]));
         ot.record(now, &counts(&[]));
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn test_slot_is_reused_after_a_day() {
         let ot = OverTime::new();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         ot.record(now - 86400, &counts(&[QueryStatus::Blocked; 5]));
         ot.record(now, &counts(&[QueryStatus::Cached]));
         let history = ot.get_history();

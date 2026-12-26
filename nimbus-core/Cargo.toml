@@ -21,25 +21,20 @@ toml.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-signal-hook.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
 dashmap.workspace = true
 foldhash.workspace = true
 rand.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-hostname.workspace = true
 socket2.workspace = true
-futures-util.workspace = true
 dhcproto.workspace = true
 libc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
-signal-hook-tokio = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.14.10"

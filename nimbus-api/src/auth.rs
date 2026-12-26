@@ -15,7 +15,6 @@ use password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use serde::Deserialize;
 
 use tracing::warn;
-use uuid::Uuid;
 
 use nimbus_core::database::{
     DatabaseError,
@@ -143,8 +142,9 @@ pub fn create_session(
     user_agent: Option<&str>,
     timeout_secs: u64,
 ) -> Result<String, AuthError> {
-    let sid = Uuid::new_v4().to_string();
-    let expires_at = chrono::Utc::now().timestamp() + timeout_secs as i64;
+    // From a cryptographically secure generator.
+    let sid = format!("{:032x}", rand::random::<u128>());
+    let expires_at = nimbus_core::unix_now() + timeout_secs as i64;
     db.create_session(&sid, expires_at, client_ip, user_agent)?;
     Ok(sid)
 }
@@ -154,7 +154,7 @@ pub fn create_session(
 pub fn validate_session(db: &QueryDb, sid: &str) -> Result<Session, AuthError> {
     let session = db.get_session(sid)?.ok_or(AuthError::Unauthorized)?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = nimbus_core::unix_now();
     if session.expires_at < now {
         // Clean up expired session
         let _ = db.delete_session(sid);
@@ -190,7 +190,7 @@ impl SessionCache {
     /// Validate a SID. Cache hit: check expiry in memory (no DB). Cache miss:
     /// load from DB, evict if expired, cache the valid session.
     pub fn validate(&self, db: &QueryDb, sid: &str) -> Result<Session, AuthError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = nimbus_core::unix_now();
 
         // Fast path: in-memory
         if let Some(s) = self.sessions.get(sid) {
@@ -293,7 +293,7 @@ impl AuthRateLimiter {
     /// Check if a request from `key` (e.g. IP address) is allowed.
     /// Returns `true` if the request is within the rate limit.
     pub fn check(&self, key: &str) -> bool {
-        let now = chrono::Utc::now().timestamp();
+        let now = nimbus_core::unix_now();
         let mut timestamps = self.attempts.entry(key.to_string()).or_default();
 
         // Remove entries outside the window (also prunes the Vec so stale
@@ -344,7 +344,7 @@ mod tests {
     fn seed_session(db: &QueryDb, sid: &str) -> Session {
         db.create_session(
             sid,
-            chrono::Utc::now().timestamp() + 3600,
+            nimbus_core::unix_now() + 3600,
             Some("127.0.0.1"),
             Some("test"),
         )
@@ -370,7 +370,7 @@ mod tests {
         let db = test_db();
         let cache = SessionCache::new();
         // Session already expired
-        db.create_session("old", chrono::Utc::now().timestamp() - 10, None, None)
+        db.create_session("old", nimbus_core::unix_now() - 10, None, None)
             .unwrap();
         assert!(cache.validate(&db, "old").is_err());
         // Cache must not hold the expired entry
@@ -386,12 +386,12 @@ mod tests {
         let s2 = seed_session(&db, "b");
         cache.insert(&s1);
         cache.insert(&s2);
-        db.create_session("gone", chrono::Utc::now().timestamp() - 10, None, None)
+        db.create_session("gone", nimbus_core::unix_now() - 10, None, None)
             .unwrap();
         let expired = db.get_session("gone").unwrap().unwrap();
         cache.insert(&expired);
 
-        let now = chrono::Utc::now().timestamp();
+        let now = nimbus_core::unix_now();
         cache.remove_expired(now);
 
         // Valid sessions still served from cache
@@ -421,7 +421,7 @@ mod tests {
         assert!(limiter.check("1.2.3.4"));
         assert_eq!(limiter.attempts.len(), 1);
         // Force window expiry by moving timestamps back
-        let past = chrono::Utc::now().timestamp() - 120;
+        let past = nimbus_core::unix_now() - 120;
         limiter.attempts.insert("1.2.3.4".into(), vec![past]);
         // Next check prunes the expired timestamp and records a fresh one
         assert!(limiter.check("1.2.3.4"));

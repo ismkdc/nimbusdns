@@ -205,7 +205,7 @@ impl DhcpServer {
         hostname: Option<String>,
     ) -> bool {
         let mut leases = self.leases.write();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // Capture the MAC's previous IP before overwriting the lease entry
         let old_ip = leases.get(&mac).map(|l| l.ip);
         let conflict = leases
@@ -246,7 +246,7 @@ impl DhcpServer {
     /// to (or leased to) a different MAC, or reuse an IP the server was told
     /// is already in use elsewhere.
     fn can_client_request(&self, mac: [u8; 6], ip: Ipv4Addr) -> bool {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         if self.excluded.read().contains(&u32::from(ip)) {
             return false;
         }
@@ -604,7 +604,7 @@ fn process_dhcp_message(server: &DhcpServer, msg: &Message) -> Option<Message> {
     reclaim_expired_locked(server);
     match kind {
         MessageType::Discover => {
-            let now = chrono::Utc::now().timestamp();
+            let now = crate::unix_now();
             let existing = server
                 .leases
                 .read()
@@ -686,7 +686,7 @@ fn process_dhcp_message(server: &DhcpServer, msg: &Message) -> Option<Message> {
                     .get(&mac)
                     .and_then(|l| l.hostname.clone()),
             };
-            let expires = chrono::Utc::now().timestamp() + i64::from(cfg.lease_time);
+            let expires = crate::unix_now() + i64::from(cfg.lease_time);
             if !server.try_commit_lease(mac, ip, expires, hostname.clone()) {
                 warn!("DHCP NAK ip={} mac={} (IP conflict)", ip, mac_string(&mac));
                 return Some(build_nak(msg, server));
@@ -711,7 +711,7 @@ fn process_dhcp_message(server: &DhcpServer, msg: &Message) -> Option<Message> {
         }
         MessageType::Decline => {
             if let Some(ip) = requested {
-                server.handle_decline(mac, ip, chrono::Utc::now().timestamp());
+                server.handle_decline(mac, ip, crate::unix_now());
             }
             None
         }
@@ -872,7 +872,7 @@ fn reclaim_expired(server: &DhcpServer) {
 }
 
 fn reclaim_expired_locked(server: &DhcpServer) {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::unix_now();
 
     // 1. Clean expired leases
     let mut expired_ips = Vec::new();
@@ -1013,7 +1013,7 @@ fn load_persisted_leases(
 ) -> HashMap<[u8; 6], Lease> {
     // Ensure the table exists
     let _ = crate::database::queries::ensure_dhcp_leases_table(db);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::unix_now();
     let mut leases = HashMap::new();
     if let Ok(rows) = crate::database::queries::load_dhcp_leases(db) {
         for (mac_str, ip_u32, hostname, expires_at) in rows {
@@ -1061,7 +1061,7 @@ pub fn get_leases(server: &DhcpServer) -> Vec<Lease> {
 }
 
 pub fn get_lease_count(server: &DhcpServer) -> usize {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::unix_now();
     reclaim_expired(server);
     server
         .leases
@@ -1174,7 +1174,7 @@ mod tests {
         let server = make_server();
         let discover = sample_discover();
         let mac = discover.chaddr().try_into().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         assert!(server.try_commit_lease(mac, ip("192.168.1.100"), now - 1, None));
         server.pool.write().mark_allocated(ip("192.168.1.100"));
         let offer = process_dhcp_message(&server, &discover).unwrap();
@@ -1190,7 +1190,7 @@ mod tests {
         let server = make_server();
         let discover = sample_discover();
         let mac = discover.chaddr().try_into().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         assert!(server.try_commit_lease(mac, ip("192.168.1.100"), now + 10, None));
         let offer = process_dhcp_message(&server, &discover).unwrap();
         server.leases.write().get_mut(&mac).unwrap().expires_at = now - 1;
@@ -1211,7 +1211,7 @@ mod tests {
     fn expired_offer_does_not_free_committed_lease() {
         let server = make_server();
         let addr = ip("192.168.1.100");
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         server
             .offered
             .write()
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn lease_move_does_not_free_another_clients_active_ip() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         let addr = ip("192.168.1.100");
         assert!(server.try_commit_lease(mac(1, 1), addr, now - 1, None));
         assert!(server.try_commit_lease(mac(2, 2), addr, now + 86400, None));
@@ -1243,7 +1243,7 @@ mod tests {
     #[test]
     fn unowned_decline_cannot_delete_valid_lease_or_quarantine_address() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         let addr = ip("192.168.1.100");
         assert!(server.try_commit_lease(mac(1, 1), addr, now + 86400, None));
         server.handle_decline(mac(1, 1), ip("192.168.1.150"), now);
@@ -1338,7 +1338,7 @@ mod tests {
     #[test]
     fn test_request_allowed_for_own_offer() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         server
             .offered
             .write()
@@ -1352,7 +1352,7 @@ mod tests {
     #[test]
     fn test_request_allowed_for_own_lease() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         assert!(server.try_commit_lease(mac(1, 1), ip("192.168.1.100"), now + 3600, None));
         assert!(server.can_client_request(mac(1, 1), ip("192.168.1.100")));
         assert!(!server.can_client_request(mac(2, 2), ip("192.168.1.100")));
@@ -1368,7 +1368,7 @@ mod tests {
     #[test]
     fn test_request_expired_offer_rejected() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         server
             .offered
             .write()
@@ -1379,7 +1379,7 @@ mod tests {
     #[test]
     fn test_lease_move_releases_old_pool_ip() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // Client leases 192.168.1.100
         assert!(server.try_commit_lease(mac(1, 1), ip("192.168.1.100"), now + 3600, None));
         server.pool.write().mark_allocated(ip("192.168.1.100"));
@@ -1409,7 +1409,7 @@ mod tests {
     #[test]
     fn test_declined_ip_not_requestable() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // Quarantine an IP
         server
             .declined
@@ -1430,7 +1430,7 @@ mod tests {
     #[test]
     fn test_declined_ip_skipped_by_pool() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         server
             .declined
             .write()
@@ -1449,7 +1449,7 @@ mod tests {
     #[test]
     fn test_reclaim_does_not_release_double_allocated_ip() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // MAC A leases .100 (expired), MAC B later steals the same IP (still
         // active). Reclaim must NOT release .100 back to the pool, because B
         // still uses it — otherwise it could be handed to a third client.
@@ -1479,7 +1479,7 @@ mod tests {
         // genuinely in use by another device (e.g. a static/VM host). Once
         // declined, the IP must stay out of the pool permanently.
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         // Simulate the real DECLINE handler on a quarantined IP
         server
             .offered
@@ -1866,7 +1866,7 @@ mod tests {
     #[test]
     fn test_reclaim_expired_offer() {
         let server = make_server();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::unix_now();
         server
             .offered
             .write()
